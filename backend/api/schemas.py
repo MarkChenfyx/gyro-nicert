@@ -122,27 +122,6 @@ class PortfolioSaveRequest(BaseModel):
     components: list[PortfolioComponentRequest] = Field(min_length=1, max_length=50)
 
 
-class LiveSourceImportRequest(BaseModel):
-    trade_date: str
-    name: str = Field(default="实盘组合", max_length=80)
-    # 默认 local_dir：直接读取 .env 中分别配置的策略目录和 .vntrader 目录。
-    source_kind: str = "local_dir"
-    package_base64: str = ""
-    settings: dict[str, Any] = Field(default_factory=dict)
-    states: dict[str, Any] = Field(default_factory=dict)
-
-
-class LiveSnapshotRequest(BaseModel):
-    trade_date: str
-    settings: dict[str, Any] = Field(default_factory=dict)
-    states: dict[str, Any] = Field(default_factory=dict)
-
-
-class LiveTrackRequest(BaseModel):
-    trade_date: str
-    update_data: bool = True
-
-
 class DataDownloadRequest(BaseModel):
     symbol: str
     exchange: str

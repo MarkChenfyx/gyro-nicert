@@ -214,9 +214,7 @@ export function Sidebar({
           ["optimize", zh.optimize],
           ["pool", zh.pool],
           ["research", zh.research],
-          ["portfolio", zh.portfolio],
-          ["live", zh.live],
-          ["execution", zh.execution]
+          ["portfolio", zh.portfolio]
         ] as Array<[PageKey, string]>).map(([key, label]) => (
           <button key={key} type="button" className={`nav-button ${page === key ? "is-active" : ""}`} onClick={() => onPageChange(key as PageKey)}>
             <span>{label}</span>

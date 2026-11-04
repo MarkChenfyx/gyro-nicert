@@ -348,65 +348,8 @@ export function archivePortfolio(portfolioId: string) {
   return request<any>(`/api/portfolios/${encodeURIComponent(portfolioId)}/archive`, { method: "POST" });
 }
 
-export function getLiveLocalStatus() {
-  return request<any>("/api/live/local-status", { cache: "no-store" });
-}
-
 export function listResearchSymbols() {
   return request<{ symbols: string[] }>("/api/research/symbols");
-}
-
-export function getLivePriceBars(symbol: string, day: string) {
-  return request<any>(`/api/live/price-bars?vt_symbol=${encodeURIComponent(symbol)}&trade_date=${encodeURIComponent(day)}`);
-}
-
-export function getLiveAutomationStatus() {
-  return request<any>("/api/live/automation-status", { cache: "no-store" });
-}
-
-export function getBrokerOverview() {
-  return request<any>("/api/live/broker", { cache: "no-store" });
-}
-
-export function captureBrokerDbf() {
-  return request<any>("/api/live/broker/capture", { method: "POST" });
-}
-
-export function listLiveSources() {
-  return request<any>("/api/live/sources", { cache: "no-store" });
-}
-
-export function createLiveSource(payload: { trade_date: string; name?: string }) {
-  return request<any>("/api/live/sources", { method: "POST", body: JSON.stringify(payload) });
-}
-
-export function getLiveSource(sourceId: string) {
-  return request<any>(`/api/live/sources/${encodeURIComponent(sourceId)}`, { cache: "no-store" });
-}
-
-export function deleteLiveSource(sourceId: string) {
-  return request<any>(`/api/live/sources/${encodeURIComponent(sourceId)}`, { method: "DELETE" });
-}
-
-export function importLiveSnapshot(sourceId: string, tradeDate: string) {
-  return request<any>(`/api/live/sources/${encodeURIComponent(sourceId)}/snapshots`, {
-    method: "POST",
-    body: JSON.stringify({ trade_date: tradeDate })
-  });
-}
-
-export function trackLiveDay(sourceId: string, tradeDate: string, updateData = true) {
-  return request<any>(`/api/live/sources/${encodeURIComponent(sourceId)}/track`, {
-    method: "POST",
-    body: JSON.stringify({ trade_date: tradeDate, update_data: updateData })
-  });
-}
-
-export function getLiveRecord(sourceId: string, tradeDate: string) {
-  return request<any>(
-    `/api/live/sources/${encodeURIComponent(sourceId)}/records/${encodeURIComponent(tradeDate)}`,
-    { cache: "no-store" }
-  );
 }
 
 export async function downloadPortfolioCsv(portfolioId: string, filename: string) {
@@ -490,10 +433,3 @@ export function deleteOptimizationCurveSnapshot(snapshotId: string) {
   });
 }
 
-export function getExecutorRuns() {
-  return request<any>("/api/executor/runs", { cache: "no-store" });
-}
-
-export function getExecutorOverview(run: string) {
-  return request<any>(`/api/executor/overview?run=${encodeURIComponent(run)}`, { cache: "no-store" });
-}

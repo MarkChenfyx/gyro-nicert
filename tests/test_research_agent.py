@@ -250,3 +250,57 @@ def test_plan_mode_waits_for_plan_confirmation_and_rejection_stops_execution(mon
     assert payload["plan_approved"] is False
     tool_message = next(message for message in provider.seen[1] if message["role"] == "tool")
     assert "修改计划" in json.loads(tool_message["content"])["message"]
+
+
+def test_documents_are_listed_read_and_validated(monkeypatch, tmp_path):
+    import base64
+
+    from backend.core import paths
+
+    documents = tmp_path / "documents"
+    texts = tmp_path / "natural_language"
+    texts.mkdir()
+    (texts / "均线.txt").write_text("5 日均线上穿 20 日均线买入", encoding="gbk")
+    monkeypatch.setattr(paths, "DOCUMENTS_ROOT", documents)
+    monkeypatch.setattr(paths, "NATURAL_LANGUAGE_ROOT", texts)
+
+    saved = agent.save_document("../论文.md", base64.b64encode("# 动量\n过去 20 日涨幅".encode()).decode())
+    assert saved["name"] == "论文.md"
+    assert (documents / "论文.md").exists()
+    with pytest.raises(ValueError):
+        agent.save_document("evil.exe", base64.b64encode(b"x").decode())
+
+    names = [item["name"] for item in tools.tool_list_documents({})["documents"]]
+    assert names == ["论文.md", "策略文本/均线.txt"]
+    assert "过去 20 日涨幅" in tools.tool_read_document({}, name="论文.md")["text"]
+    assert "均线上穿" in tools.tool_read_document({}, name="策略文本/均线.txt")["text"]
+    with pytest.raises(tools.ToolError):
+        tools.tool_read_document({}, name="../../.env")
+
+
+def test_cost_stress_scales_costs_on_the_same_period(monkeypatch):
+    from backend.services import optimization_service
+
+    captured = {}
+
+    def fake_isolated(name, kwargs, timeout):
+        captured.update(kwargs["config"])
+        return {"run_id": "s1", "summary": {"unit_return_pct": 6.0, "sharpe": 0.8}}
+
+    monkeypatch.setattr(tools, "run_isolated", fake_isolated)
+    monkeypatch.setattr(tools, "_run_paths", lambda run_id: ({"strategy_code": "c"}, {"start_date": "2023-01-01", "end_date": "2026-03-11", "rate": 0.0001, "slippage": 0.002}))
+    monkeypatch.setattr(tools, "_variant_rows", lambda run_id, variant: ([
+        {"date": "2025-01-02", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 0.0},
+        {"date": "2025-01-03", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 1.0},
+    ], []))
+    monkeypatch.setattr(optimization_service, "get_search_space", lambda run_id: {"base_parameters": {"n": 1}})
+    state = {"runs": {"r1": {"vt_symbol": "511380.SSE", "interval": "1m", "strategy_name": "s"}}, "holdout_used": True}
+
+    result = tools.execute_tool("cost_stress", {"run_id": "r1"}, state)
+
+    assert (captured["rate"], captured["slippage"]) == pytest.approx((0.0002, 0.004))
+    assert (captured["start_date"], captured["end_date"]) == ("2023-01-01", "2026-03-11")
+    assert result["return_kept_ratio"] == pytest.approx(0.6)
+    with pytest.raises(tools.ToolError):
+        tools.execute_tool("cost_stress", {"run_id": "r1", "multiplier": 10}, state)
+

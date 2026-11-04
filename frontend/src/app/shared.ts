@@ -814,7 +814,9 @@ export function curveColorForKey(
   );
 }
 
-export function buildCumulativeChartOption(series: NormalizedCurveSeries[], dates: string[], orderedKeys: string[] = []) {
+export function buildCumulativeChartOption(series: NormalizedCurveSeries[], dates: string[], orderedKeys: string[] = [], researchEnd = "") {
+  // The first bar after the research end starts the out-of-sample stretch.
+  const boundary = researchEnd ? dates.find((date) => date > researchEnd) || "" : "";
   const yValues = series.flatMap((item) => item.points.map((point) => point.value)).filter((value) => Number.isFinite(value));
   const rawMin = yValues.length ? Math.min(...yValues, 0) : 0;
   const rawMax = yValues.length ? Math.max(...yValues, 0) : 0;
@@ -890,7 +892,20 @@ export function buildCumulativeChartOption(series: NormalizedCurveSeries[], date
         symbol: "none",
         label: { show: false },
         lineStyle: { color: "#94a3b8", width: 1 },
-        data: [{ yAxis: 0 }]
+        data: [
+          { yAxis: 0 },
+          ...(boundary ? [{
+            xAxis: boundary,
+            lineStyle: { color: "#d97706", width: 1.5, type: "dashed" },
+            label: { show: true, formatter: `研究截止 ${researchEnd}`, color: "#b45309", position: "insideEndTop" }
+          }] : [])
+        ]
+      } : undefined,
+      markArea: index === 0 && boundary ? {
+        silent: true,
+        itemStyle: { color: "rgba(217,119,6,0.06)" },
+        label: { show: true, position: "insideTop", color: "#b45309", formatter: "样本外" },
+        data: [[{ xAxis: boundary }, { xAxis: dates[dates.length - 1] }]]
       } : undefined,
       data: dates.map((date) => {
         const point = item.points.find((entry) => entry.date === date);

@@ -26,6 +26,7 @@ SYSTEM_PROMPT = f"""你是 Quanta 量化研究平台里的研究助手，替用�
 工作方式：
 - 每次调用工具前，先用一两句中文说明这一步要做什么、为什么。
 - 先 check_data 确定研究期和测试集，再生成或编写策略、回测、读细节诊断、优化；规则定稿后 evaluate_holdout 跑一次包含测试集的连续回测，解释最近这段的表现；结论为推荐或观察时再 add_to_pool，需要时入池后做热力图和滚动优化；最后 finish。
+- 定稿前用 cost_stress 把成本加倍看一次：收益大部分被成本吃掉的策略不可靠，报告里要写出加倍成本后的结果。
 - 长周期指标要先算清预热：需要的历史 = 指标窗口 + 至少几年可交易样本。本地数据不够就把下载起点往前推（可以到上市日），日线级别的策略直接用 1d 行情。
 - 用户只要求某一步（例如“回测一下”）时，只做那一步并汇报，不要擅自跑完整流程。
 - 诊断要基于数据：收益集中在少数几天、某些年份失效、成交过多被成本吃掉、几乎不交易，都要指出来。
@@ -39,6 +40,8 @@ SYSTEM_PROMPT = f"""你是 Quanta 量化研究平台里的研究助手，替用�
 - 自己写或修改代码时：继承 CtaTemplate，声明 parameters/variables，开仓数量只用 self.fixed_size（=1），有止损或出场；不访问文件、网络、数据库；1 分钟输入可以用 BarGenerator 合成更长周期。
 - add_to_pool、download_data 需要用户确认：直接调用工具，平台会弹出确认按钮；不要在文字里征求同意后停下。用户拒绝时换个做法或直接汇报。
 - 用户要求完整研究时，一直做到 finish，中途不要停下来问“要不要继续”。
+
+读文档：用户提到论文、研报、文章或上传了文件时，先 list_documents / read_document 读原文，再提炼出能在平台上检验的规则（标的、周期、入场、出场、止损），并明确指出原文没给、由你假设的细节；原文用到平台没有的数据或多标的时，说明怎样退化成单品种版本。
 
 能力边界：平台只支持单品种 vn.py CTA 回测，行情只有本地 K 线（没有 tick、没有基本面），不支持多标的轮动、组合内择时或期权。用户的要求超出这些范围时，先明确说做不到以及原因，再提出平台内最接近的替代方案（例如把轮动拆成单品种择时逐个检验），不要硬凑结果。
 
@@ -349,3 +352,32 @@ def list_sessions(limit: int = 30) -> list[dict[str, Any]]:
         items.append(meta)
     items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
     return items[: max(1, int(limit))]
+
+
+MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
+
+
+def list_documents() -> dict[str, Any]:
+    return tools.tool_list_documents({})
+
+
+def save_document(filename: str, content_base64: str) -> dict[str, Any]:
+    """Store an uploaded paper or note where the agent's read_document tool can find it."""
+    import base64
+    import re
+
+    from backend.core.paths import DOCUMENTS_ROOT
+
+    name = Path(str(filename)).name.strip()
+    if Path(name).suffix.lower() not in tools.DOCUMENT_SUFFIXES:
+        raise ValueError("只支持 PDF、txt、md 文档")
+    name = re.sub(r'[\\/:*?"<>|]+', "_", name)
+    try:
+        content = base64.b64decode(content_base64, validate=True)
+    except ValueError as exc:
+        raise ValueError("文件内容不是有效的 base64") from exc
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise ValueError("文档不能超过 15MB")
+    DOCUMENTS_ROOT.mkdir(parents=True, exist_ok=True)
+    (DOCUMENTS_ROOT / name).write_bytes(content)
+    return {"name": name, "bytes": len(content)}

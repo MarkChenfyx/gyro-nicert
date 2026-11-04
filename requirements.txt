@@ -6,6 +6,7 @@ numpy==2.4.6
 optuna==4.9.0
 pandas==2.3.3
 plotly==6.8.0
+pypdf==6.21.4
 vnpy==4.4.0
 vnpy_ctastrategy==1.4.1
 rqdatac==3.5.2

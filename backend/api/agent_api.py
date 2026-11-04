@@ -18,6 +18,11 @@ class AgentConfirmRequest(BaseModel):
     approved: bool
 
 
+class AgentDocumentRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    content_base64: str = Field(min_length=1)
+
+
 @router.get("/sessions")
 def list_sessions(limit: int = 30) -> dict:
     return {"items": research_agent_service.list_sessions(limit)}
@@ -41,6 +46,16 @@ def send_message(session_id: str, payload: AgentMessageRequest) -> dict:
 @router.post("/sessions/{session_id}/confirm")
 def confirm(session_id: str, payload: AgentConfirmRequest) -> dict:
     return research_agent_service.confirm(session_id, payload.approved)
+
+
+@router.get("/documents")
+def list_documents() -> dict:
+    return research_agent_service.list_documents()
+
+
+@router.post("/documents")
+def upload_document(payload: AgentDocumentRequest) -> dict:
+    return research_agent_service.save_document(payload.filename, payload.content_base64)
 
 
 @router.post("/sessions/{session_id}/stop")

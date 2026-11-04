@@ -580,6 +580,11 @@ export default function PoolPage({
     [compareCurves, curveEndDate, curveStartDate]
   );
   const compareLabels = useMemo(() => Object.fromEntries(compareItems.map((item: any) => [item.pool_item_id, compareItemLabel(item)])), [compareItems]);
+  // Mark the research end only when every compared snapshot shares one; mixed boundaries would mislead.
+  const compareResearchEnd = useMemo(() => {
+    const ends = new Set(compareItems.map((item: any) => String(item.research_end || "")));
+    return ends.size === 1 ? [...ends][0] : "";
+  }, [compareItems]);
   const poolVisibleKeys = useMemo(() => [...selectedIds, ...(showBenchmark ? ["buy_hold"] : [])], [selectedIds, showBenchmark]);
   const displayedCurveItems = useMemo(() => {
     const candidateById = new Map(candidateItems.map((item) => [String(item.pool_item_id), item]));
@@ -893,7 +898,7 @@ export default function PoolPage({
             <span>{selectedSymbol || "buy_hold"}</span>
           </label>
         </div>
-        {compareItems.length && poolVisibleKeys.length > 0 ? <div className="library-curve-panel unified-curve-panel"><MultiVariantCurveChart curves={filteredCompareCurves} visibleKeys={poolVisibleKeys} labels={compareLabels} benchmarkLabel={selectedSymbol || "buy_hold"} orderedKeys={[...poolCurveControlItems.map((item) => item.key), ...(showBenchmark ? ["buy_hold"] : [])]} showLegend={false} height={420} /></div> : compareItems.length ? <div className="empty-state">当前没有展示的曲线，可在上方重新勾选。</div> : <div className="empty-state">请至少选择一个策略。</div>}
+        {compareItems.length && poolVisibleKeys.length > 0 ? <div className="library-curve-panel unified-curve-panel"><MultiVariantCurveChart curves={filteredCompareCurves} visibleKeys={poolVisibleKeys} labels={compareLabels} benchmarkLabel={selectedSymbol || "buy_hold"} orderedKeys={[...poolCurveControlItems.map((item) => item.key), ...(showBenchmark ? ["buy_hold"] : [])]} showLegend={false} height={420} researchEnd={compareResearchEnd} /></div> : compareItems.length ? <div className="empty-state">当前没有展示的曲线，可在上方重新勾选。</div> : <div className="empty-state">请至少选择一个策略。</div>}
         {(comparison?.diagnostics || []).length > 0 && <div className="diagnostic-list">{comparison.diagnostics.map((item: any, index: number) => <Tag color="orange" key={`${item.message}-${index}`}>{item.message}</Tag>)}</div>}
       </section>
 

@@ -480,3 +480,10 @@ export function confirmAgentAction(sessionId: string, approved: boolean) {
 export function stopAgentSession(sessionId: string) {
   return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/stop`, { method: "POST" });
 }
+
+export function uploadAgentDocument(filename: string, contentBase64: string) {
+  return request<{ name: string; bytes: number }>("/api/agent/documents", {
+    method: "POST",
+    body: JSON.stringify({ filename, content_base64: contentBase64 })
+  });
+}

@@ -8,7 +8,8 @@ import {
   getAgentSession,
   listAgentSessions,
   sendAgentMessage,
-  stopAgentSession
+  stopAgentSession,
+  uploadAgentDocument
 } from "../api";
 
 export type AgentUiHint = { page: "optimize" | "pool" | "research"; run_id?: string; pool_item_id?: string };
@@ -16,7 +17,7 @@ export type AgentActivity = { label: string; detail?: string; heavy?: boolean } 
 
 const ACTIVE = new Set(["running", "waiting_confirmation"]);
 // Tools that start a platform task with its own progress, shown in the workspace activity bar.
-const HEAVY_TOOLS = new Set(["backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
+const HEAVY_TOOLS = new Set(["cost_stress", "backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
 const POLL_MS = 1500;
 const PLAN_MODE_STORAGE_KEY = "quanta.agent_plan_mode";
 
@@ -33,7 +34,10 @@ const TOOL_LABELS: Record<string, string> = {
   run_parameter_heatmap: "参数热力图",
   run_walk_forward: "滚动优化检验",
   evaluate_holdout: "测试集评估",
+  cost_stress: "成本压力测试",
   propose_plan: "研究计划",
+  list_documents: "查看文档列表",
+  read_document: "阅读文档",
   finish: "提交研究报告"
 };
 
@@ -162,6 +166,19 @@ function resultChips(tool: string, result: any): Chip[] {
       ];
     case "get_parameters":
       return [{ label: "可优化参数", value: (result.parameters || []).map((item: any) => `${item.name}=${item.current}`).join("  ") || "—" }];
+    case "cost_stress":
+      return [
+        { label: `成本×${result.multiplier}`, value: `收益 ${pct(result.original?.unit_return_pct)} → ${pct(result.stressed?.unit_return_pct)}`, tone: tone(result.stressed?.unit_return_pct) },
+        { label: "Sharpe", value: `${num(result.original?.sharpe)} → ${num(result.stressed?.sharpe)}`, tone: tone(result.stressed?.sharpe) },
+        { label: "收益保留", value: result.return_kept_ratio == null ? "—" : `${Math.round(result.return_kept_ratio * 100)}%` }
+      ];
+    case "read_document":
+      return [
+        ...(result.total_pages ? [{ label: "页", value: `${result.pages} / 共 ${result.total_pages}` }] : []),
+        { label: "字数", value: String(String(result.text || "").length) }
+      ];
+    case "list_documents":
+      return [{ label: "文档数", value: String((result.documents || []).length) }];
     case "add_to_pool":
       return [{ label: "快照", value: String(result.name || result.pool_item_id) }];
     case "run_parameter_heatmap":
@@ -203,6 +220,7 @@ function argsText(tool: string, args: Record<string, any>) {
     return Object.entries(args.parameter_ranges || {}).map(([name, spec]: [string, any]) => `${name} ${spec.low}~${spec.high}/${spec.step}`).join("  ");
   }
   if (tool === "generate_strategy") return String(args.idea || "").slice(0, 60);
+  if (tool === "read_document") return [args.name, args.start_page > 1 && `从第 ${args.start_page} 页`].filter(Boolean).join(" · ");
   return "";
 }
 
@@ -392,6 +410,32 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const draftBeforeSpeechRef = useRef("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+
+  const uploadDocument = async (file: File) => {
+    if (file.size > 15 * 1024 * 1024) {
+      message.warning("文档不能超过 15MB");
+      return;
+    }
+    setUploading(true);
+    try {
+      const contentBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const saved = await uploadAgentDocument(file.name, contentBase64);
+      setDraft((current) => `${current ? `${current.trimEnd()}\n` : ""}请阅读文档《${saved.name}》，`);
+      message.success(`已上传 ${saved.name}`);
+    } catch (error) {
+      message.error(String(error instanceof Error ? error.message : error));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
 
   const toggleListening = () => {
     if (listening) {
@@ -645,6 +689,27 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
             <span className="agent-autonav"><Switch size="small" checked={planMode} onChange={setPlanMode} />规划</span>
           </Tooltip>
           <span className="agent-input-hint">{listening ? "正在听…再点一次麦克风结束" : "Enter 发送，Shift+Enter 换行"}</span>
+          {!sessionActive && (
+            <Tooltip title="上传论文、研报或笔记（PDF / txt / md）">
+              <Button className="agent-mic" loading={uploading} onClick={() => fileInputRef.current?.click()} aria-label="上传文档">
+                {!uploading && (
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                    <path fill="currentColor" d="M16.5 6.5v10a4.5 4.5 0 0 1-9 0V5a3 3 0 0 1 6 0v10.5a1.5 1.5 0 0 1-3 0V6.5H9v9a3 3 0 0 0 6 0V5a4.5 4.5 0 0 0-9 0v11.5a6 6 0 0 0 12 0v-10h-1.5Z" />
+                  </svg>
+                )}
+              </Button>
+            </Tooltip>
+          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.txt,.md"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void uploadDocument(file);
+            }}
+          />
           {speechSupported && !sessionActive && (
             <Tooltip title={listening ? "停止语音输入" : "语音输入"}>
               <Button className={`agent-mic${listening ? " is-listening" : ""}`} onClick={toggleListening} aria-label="语音输入">

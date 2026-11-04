@@ -47,12 +47,14 @@ export function CurveChart({
   rows,
   benchmarkLabel = "buy_hold",
   height = 340,
-  showLegend = true
+  showLegend = true,
+  researchEnd = ""
 }: {
   rows: any[];
   benchmarkLabel?: string;
   height?: number;
   showLegend?: boolean;
+  researchEnd?: string;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const series = useMemo(
@@ -64,13 +66,13 @@ export function CurveChart({
     if (!ref.current) return;
     const element = ref.current;
     const chart = echarts.init(element);
-    chart.setOption(buildCumulativeChartOption(series, dates), true);
+    chart.setOption(buildCumulativeChartOption(series, dates, [], researchEnd), true);
     const stopObserving = observeChartResize(element, chart);
     return () => {
       stopObserving();
       chart.dispose();
     };
-  }, [dates, series]);
+  }, [dates, researchEnd, series]);
   return (
     <div className="curve-chart-shell">
       <div className="curve-chart-heading">
@@ -142,7 +144,8 @@ function MultiVariantCurveChartComponent({
   benchmarkLabel = "buy_hold",
   orderedKeys = EMPTY_ORDERED_CURVE_KEYS,
   height = 340,
-  showLegend = true
+  showLegend = true,
+  researchEnd = ""
 }: {
   curves: Record<string, any[]>;
   visibleKeys: string[];
@@ -152,6 +155,7 @@ function MultiVariantCurveChartComponent({
   orderedKeys?: string[];
   height?: number;
   showLegend?: boolean;
+  researchEnd?: string;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<ReturnType<typeof echarts.init> | null>(null);
@@ -168,7 +172,7 @@ function MultiVariantCurveChartComponent({
     }
     return Array.from(seen).sort();
   }, [series]);
-  const option = useMemo(() => buildCumulativeChartOption(series, dates, orderedKeys), [dates, orderedKeys, series]);
+  const option = useMemo(() => buildCumulativeChartOption(series, dates, orderedKeys, researchEnd), [dates, orderedKeys, researchEnd, series]);
 
   useEffect(() => {
     if (!ref.current) return;

@@ -420,6 +420,17 @@ export default function StrategyResearchPage({
 
   const curveRows = context?.curve || [];
   const summary = useMemo(() => curveSummary(curveRows), [curveRows]);
+  const researchEnd = String(context?.config?.research_end || "").slice(0, 10);
+  // Unit-position return accumulated after the research end: the snapshot's out-of-sample record.
+  const outOfSample = useMemo(() => {
+    const points = summary.strategy?.points || [];
+    if (!researchEnd || !points.length) return null;
+    const before = points.filter((point) => point.date <= researchEnd);
+    const after = points.filter((point) => point.date > researchEnd);
+    if (!after.length) return null;
+    const start = before.length ? before[before.length - 1].value : 0;
+    return { days: after.length, returnPct: after[after.length - 1].value - start };
+  }, [researchEnd, summary.strategy]);
   const metrics = context?.metrics || {};
   const strategyReturn = summary.strategy?.totalReturn ?? metrics.total_return;
   const benchmarkReturn = summary.buyHold?.totalReturn;
@@ -658,11 +669,21 @@ export default function StrategyResearchPage({
                 rows={curveRows}
                 benchmarkLabel={String(context?.pool_item?.vt_symbol || "buy_hold")}
                 height={360}
+                researchEnd={researchEnd}
               />
             </div>
             <aside className="research-snapshot-card">
               <div><span>交易标的 / K 线周期</span><strong>{context.pool_item?.vt_symbol || "-"} · {context.config?.interval || "-"}</strong></div>
               <div><span>回测区间</span><strong>{context.config?.start_date || "-"} 至 {context.config?.end_date || "-"}</strong></div>
+              {researchEnd && (
+                <div>
+                  <span>研究截止 / 样本外</span>
+                  <strong>
+                    {researchEnd} 之后
+                    {outOfSample ? ` · ${outOfSample.days} 天 · ${outOfSample.returnPct >= 0 ? "+" : ""}${outOfSample.returnPct.toFixed(2)}%` : " · 暂无数据"}
+                  </strong>
+                </div>
+              )}
               <div><span>{UI_TEXT.metric.tradeCount}</span><strong>{Number(metrics.total_trade_count || 0).toLocaleString()}</strong></div>
               <div><span>{UI_TEXT.term.poolSnapshotId}</span><strong>{context.pool_item?.pool_item_id || "-"}</strong></div>
               <div className="research-parameter-summary">

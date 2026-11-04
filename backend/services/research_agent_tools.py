@@ -24,7 +24,9 @@ GENERATION_TIMEOUT_SECONDS = 150
 # Tools whose effects persist in shared platform data or cost a lot; the user approves each call.
 CONFIRM_TOOLS = {"download_data", "add_to_pool", "propose_plan"}
 # Read-only tools allowed in plan mode before the user approves a plan.
-PLANNING_TOOLS = {"list_symbols", "check_data", "propose_plan"}
+PLANNING_TOOLS = {"list_symbols", "check_data", "propose_plan", "list_documents", "read_document"}
+DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md"}
+DOCUMENT_CHAR_LIMIT = 20000
 # Once the holdout is evaluated the rules are frozen: nothing may produce a new version.
 # Pooling the evaluated version and robustness checks (still capped at research_end) stay allowed.
 LOCKED_AFTER_HOLDOUT = {"generate_strategy", "backtest_strategy", "run_optimization", "download_data"}
@@ -455,6 +457,63 @@ def tool_download_data(state: dict[str, Any], vt_symbol: str, start_date: str, e
     return {key: result.get(key) for key in ("success", "start_date", "end_date", "error")}
 
 
+def _document_sources() -> dict[str, Path]:
+    """Uploaded documents plus the workbench's strategy description texts, by display name."""
+    from backend.core.paths import DOCUMENTS_ROOT, NATURAL_LANGUAGE_ROOT
+
+    found: dict[str, Path] = {}
+    for root, prefix in ((DOCUMENTS_ROOT, ""), (NATURAL_LANGUAGE_ROOT, "策略文本/")):
+        if root.exists():
+            for path in sorted(root.iterdir()):
+                if path.is_file() and path.suffix.lower() in DOCUMENT_SUFFIXES:
+                    found[prefix + path.name] = path
+    return found
+
+
+def tool_list_documents(state: dict[str, Any], **_: Any) -> dict[str, Any]:
+    sources = _document_sources()
+    return {"documents": [{"name": name, "kind": path.suffix.lower().lstrip("."), "bytes": path.stat().st_size} for name, path in sources.items()]}
+
+
+def read_document_text(path: Path, start_page: int = 1) -> dict[str, Any]:
+    if path.suffix.lower() == ".pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(path))
+        total = len(reader.pages)
+        first = max(1, min(int(start_page or 1), total or 1))
+        parts: list[str] = []
+        last = first - 1
+        for index in range(first - 1, total):
+            text = (reader.pages[index].extract_text() or "").strip()
+            if parts and sum(len(part) for part in parts) + len(text) > DOCUMENT_CHAR_LIMIT:
+                break
+            parts.append(f"[第 {index + 1} 页]\n{text}")
+            last = index + 1
+        payload = {"pages": f"{first}-{last}", "total_pages": total, "text": "\n\n".join(parts)[:DOCUMENT_CHAR_LIMIT]}
+        if last < total:
+            payload["next"] = f"还有 {total - last} 页，需要时用 start_page={last + 1} 继续读"
+        return payload
+    raw = path.read_bytes()
+    for encoding in ("utf-8", "gbk"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return {"text": text[:DOCUMENT_CHAR_LIMIT], **({"truncated": True} if len(text) > DOCUMENT_CHAR_LIMIT else {})}
+
+
+def tool_read_document(state: dict[str, Any], name: str, start_page: int = 1, **_: Any) -> dict[str, Any]:
+    sources = _document_sources()
+    path = sources.get(str(name))
+    if path is None:
+        raise ToolError(f"找不到文档：{name}。可用的文档用 list_documents 查看")
+    return {"name": name, **read_document_text(path, start_page)}
+
+
 def tool_generate_strategy(state: dict[str, Any], idea: str, **_: Any) -> dict[str, Any]:
     from backend.strategy_generation.generation import generate_strategy_from_text
 
@@ -590,6 +649,59 @@ def split_at(rows: list[dict[str, Any]], boundary: str, key: str) -> tuple[list[
     return before, after
 
 
+def _version_parameters(run_id: str, variant: str, detail: dict[str, Any]) -> dict[str, Any]:
+    if variant == "baseline":
+        from backend.services import optimization_service
+
+        return dict(optimization_service.get_search_space(run_id).get("base_parameters") or {})
+    result = dict(detail.get("variant_results", {}).get(variant) or {})
+    parameters = dict(result.get("recommended", {}).get("parameters") or {})
+    if not parameters:
+        raise ToolError(f"找不到 {variant} 的最终参数")
+    return parameters
+
+
+def tool_cost_stress(state: dict[str, Any], run_id: str, variant: str = "baseline", multiplier: float = 2.0, **_: Any) -> dict[str, Any]:
+    """Same rules and period, costs scaled up: does the edge survive worse execution?"""
+    run_info = state.get("runs", {}).get(run_id)
+    if not run_info:
+        raise ToolError("只能对本次会话创建的 run 做成本压力测试")
+    factor = float(multiplier)
+    if not 1.0 < factor <= 5.0:
+        raise ToolError("成本倍数需要在 1～5 之间，例如 2 表示手续费和滑点都加倍")
+    detail, config = _run_paths(run_id)
+    parameters = _version_parameters(run_id, variant, detail)
+    consume_experiment(state)
+    rate = float(config.get("rate", 0.000045))
+    slippage = float(config.get("slippage", 0.001))
+    stressed = run_isolated("backtest", {
+        "strategy_name": f"{run_info['strategy_name']}_成本x{factor:g}",
+        "strategy_code": str(detail.get("strategy_code") or ""),
+        "parameters": parameters,
+        "config": {
+            "vt_symbol": run_info["vt_symbol"], "interval": run_info["interval"],
+            "start_date": config.get("start_date"), "end_date": config.get("end_date"),
+            "rate": rate * factor, "slippage": slippage * factor,
+        },
+    }, DEFAULT_TIMEOUT_SECONDS)
+    daily_results, trades = _variant_rows(run_id, variant)
+    original = summarize_backtest({}, daily_results, trades)
+    kept = (
+        round(stressed["summary"]["unit_return_pct"] / original["unit_return_pct"], 3)
+        if original["unit_return_pct"] > 0 else None
+    )
+    return {
+        "run_id": run_id,
+        "variant": variant,
+        "multiplier": factor,
+        "costs": {"rate": [rate, rate * factor], "slippage": [slippage, slippage * factor]},
+        "original": original,
+        "stressed": stressed["summary"],
+        "return_kept_ratio": kept,
+        "experiments_left": MAX_EXPERIMENTS - int(state["experiments_used"]),
+    }
+
+
 def tool_evaluate_holdout(state: dict[str, Any], run_id: str, variant: str = "baseline", **_: Any) -> dict[str, Any]:
     if state.get("holdout_used"):
         raise ToolError("测试集已经评估过一次，不能再次评估；请直接写报告")
@@ -597,15 +709,7 @@ def tool_evaluate_holdout(state: dict[str, Any], run_id: str, variant: str = "ba
     if not run_info:
         raise ToolError("只能评估本次会话创建的 run")
     detail, config = _run_paths(run_id)
-    if variant == "baseline":
-        from backend.services import optimization_service
-
-        parameters = optimization_service.get_search_space(run_id).get("base_parameters") or {}
-    else:
-        result = dict(detail.get("variant_results", {}).get(variant) or {})
-        parameters = dict(result.get("recommended", {}).get("parameters") or {})
-        if not parameters:
-            raise ToolError(f"找不到 {variant} 的最终参数")
+    parameters = _version_parameters(run_id, variant, detail)
     window = research_window(state, run_info["vt_symbol"], run_info["interval"])
     state["holdout_used"] = True
     full = run_isolated("backtest", {
@@ -616,6 +720,7 @@ def tool_evaluate_holdout(state: dict[str, Any], run_id: str, variant: str = "ba
             "vt_symbol": run_info["vt_symbol"], "interval": run_info["interval"],
             "start_date": config.get("start_date") or window["data_start"], "end_date": window["holdout_end"],
             "rate": config.get("rate", 0.000045), "slippage": config.get("slippage", 0.001),
+            "research_end": window["research_end"],
         },
         "return_rows": True,
     }, LONG_TIMEOUT_SECONDS)
@@ -666,7 +771,10 @@ HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "run_parameter_heatmap": tool_run_parameter_heatmap,
     "run_walk_forward": tool_run_walk_forward,
     "evaluate_holdout": tool_evaluate_holdout,
+    "cost_stress": tool_cost_stress,
     "propose_plan": tool_propose_plan,
+    "list_documents": tool_list_documents,
+    "read_document": tool_read_document,
     "finish": tool_finish,
 }
 
@@ -750,8 +858,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     _schema("run_walk_forward", "对策略池快照做滚动优化样本外检验（每窗口最多 100 组，测试窗 6 个月）。消耗 1 次回测预算。",
             {"pool_item_id": _STR, "parameter_ranges": _RANGES, "training_months": {"type": "integer"}},
             ["pool_item_id", "parameter_ranges"]),
+    _schema("cost_stress", "成本压力测试：同样的规则、参数和研究期，把手续费和滑点乘以 multiplier 再回测，看收益保留多少。不改变规则，测试集评估后也可以用。消耗 1 次回测预算。",
+            {"run_id": _STR, "variant": {**_STR, "description": "baseline 或优化后的 variant"}, "multiplier": {"type": "number", "description": "成本倍数，默认 2"}},
+            ["run_id"]),
     _schema("evaluate_holdout", "规则定稿后，用 run 某个版本的最终参数跑一次包含测试集的连续回测，分别给出研究期和测试集的表现。每次研究只能调用一次，之后规则锁定。",
             {"run_id": _STR, "variant": {**_STR, "description": "baseline 或优化后的 variant，默认 baseline"}}, ["run_id"]),
+    _schema("list_documents", "列出用户上传的文档（论文、研报、笔记）和平台里的策略描述文本。", {}, []),
+    _schema("read_document", "读取一个文档的文字。PDF 按页读取，每次约 2 万字，内容没读完时用 start_page 继续。",
+            {"name": {**_STR, "description": "list_documents 返回的 name"}, "start_page": {"type": "integer"}}, ["name"]),
     _schema("propose_plan", "规划模式下提交研究计划，由用户确认后才能执行回测等操作。需求还不清楚时先用文字提问，不要急着提交。",
             {"goal": {**_STR, "description": "一句话研究目标"},
              "vt_symbol": _STR, "interval": _STR,

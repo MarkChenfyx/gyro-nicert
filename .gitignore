@@ -9,6 +9,7 @@ storage/runtime/
 storage/cache/
 storage/pool/
 storage/portfolios/
+storage/documents/
 storage/db/*.sqlite
 storage/db/*.db
 storage/strategies/generated/

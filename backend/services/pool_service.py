@@ -348,6 +348,7 @@ def _compare_item(detail: dict[str, Any]) -> dict[str, Any]:
         "curve": curve,
         "trades_preview": trades_rows[:20],
         "trade_count": _resolved_trade_count(metrics, curve, trades_rows),
+        "research_end": _date_only(dict(detail.get("config") or {}).get("research_end")),
     }
 
 
@@ -375,6 +376,7 @@ def _compare_payload_from_parts(detail: dict[str, Any], *, metrics: dict[str, An
         "curve": curve,
         "trades_preview": trades_rows[:20],
         "trade_count": _resolved_trade_count(metrics, curve, trades_rows),
+        "research_end": _date_only(dict(detail.get("config") or {}).get("research_end")),
     }
 
 
@@ -535,6 +537,12 @@ def add_variant_to_pool(
     manifest["pool_strategy_name"] = resolved_strategy_name
     manifest["strategy_name"] = f"{resolved_strategy_name} | {pool_version}"
     _write_json_atomic(manifest_path, manifest)
+    # Everything after the last day the research looked at is out of sample; the rerun below
+    # extends the curve to today, so record the boundary before it moves end_date.
+    snapshot_config = _read_json(pool_path / "config.json")
+    if snapshot_config and not _text(snapshot_config.get("research_end")):
+        snapshot_config["research_end"] = _date_only(snapshot_config.get("end_date"))
+        _write_json_atomic(pool_path / "config.json", snapshot_config)
 
     pool_item = pool_repository.create_pool_item(
         pool_item_id=pool_item_id,

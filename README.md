@@ -67,6 +67,8 @@ tests/                    自动化测试
 pip install -e .
 ```
 
+`requirements.txt` 记录本机验证过的直接依赖版本（Windows / Python 3.13），包括 `rqdatac`、`scikit-learn` 和 `TA-Lib`，需要时用 `pip install -r requirements.txt` 安装。
+
 真实回测环境还需要安装与你的 vn.py 部署匹配的 `vnpy` 与 `vnpy_ctastrategy`。工作台实际导入的是 `backend/backtesting/cta_engine.py`，不会直接使用 site-packages 中的 vn.py CTA 回测引擎。若使用 RQData 下载行情，还需要安装 `rqdatac`。
 
 ## 配置

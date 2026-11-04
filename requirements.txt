@@ -1,5 +1,4 @@
 # Direct dependency versions used for local verification; Python 3.13 on Windows.
-# Model compatibility must also be checked against the deployment environment.
 fastapi==0.139.0
 uvicorn==0.50.2
 httpx==0.28.1

@@ -58,11 +58,3 @@ app.include_router(data_api.router)
 app.include_router(natural_language_api.router)
 app.include_router(optimization_api.router)
 app.include_router(strategy_research_api.router)
-
-# Server mode serves the built frontend on the same loopback port as the API.
-from fastapi.staticfiles import StaticFiles
-from backend.core.paths import PROJECT_ROOT
-
-frontend_dist = PROJECT_ROOT / "frontend" / "dist"
-if (frontend_dist / "index.html").is_file():
-    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

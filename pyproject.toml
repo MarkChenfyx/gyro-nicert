@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gyro-nicert"
+name = "quanta"
 version = "0.1.0"
 description = "Quant Research Workbench foundation"
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
-include = ["backend*", "executor*"]
+include = ["backend*"]
 
 [tool.setuptools.package-data]
 "backend.strategy_generation" = ["assets/**/*.md", "assets/**/*.py"]

@@ -1,5 +1,4 @@
 .env
-.vntrader/
 .venv/
 __pycache__/
 *.pyc
@@ -8,10 +7,8 @@ build/
 *.egg-info/
 storage/runtime/
 storage/cache/
-storage/live_sources/
 storage/pool/
 storage/portfolios/
-storage/live/
 storage/db/*.sqlite
 storage/db/*.db
 storage/strategies/generated/
@@ -21,8 +18,4 @@ frontend/node_modules/
 *.log
 outputs/
 lab/
-storage/executor/
-executor/config.toml
 
-storage/executor_v2/
-storage/server_mirror/

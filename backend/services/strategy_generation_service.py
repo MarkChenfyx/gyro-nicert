@@ -306,7 +306,7 @@ def create_initial_review(
             return cached
 
     numbered_code = "\n".join(f"{index:04d}: {line}" for index, line in enumerate(strategy_code.splitlines(), start=1))
-    provider = build_provider({**dict(options or {}), "temperature": 0.05})
+    provider = build_provider(options)
     content = provider.complete(
         [
             {"role": "system", "content": INITIAL_REVIEW_SYSTEM_PROMPT},

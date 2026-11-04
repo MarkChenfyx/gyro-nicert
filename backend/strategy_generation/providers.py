@@ -28,7 +28,7 @@ class LlmConfig:
     base_url: str
     model: str
     timeout: float
-    temperature: float
+    temperature: float | None
 
     @classmethod
     def from_options(cls, options: dict[str, Any] | None = None) -> "LlmConfig":
@@ -54,7 +54,9 @@ class LlmConfig:
             or DEFAULT_MODELS[provider]
         ).strip()
         timeout = float(values.get("timeout") or env("GYRO_LLM_TIMEOUT", env("OPENAI_TIMEOUT", "60")) or 60)
-        temperature = float(values.get("temperature") or env("GYRO_LLM_TEMPERATURE", "0.1") or 0.1)
+        # Reasoning models only accept the default temperature, so it is sent only when configured.
+        raw_temperature = str(values.get("temperature") or env("GYRO_LLM_TEMPERATURE", "")).strip()
+        temperature = float(raw_temperature) if raw_temperature else None
         return cls(provider=provider, api_key=api_key, base_url=base_url, model=model, timeout=timeout, temperature=temperature)
 
 
@@ -74,9 +76,9 @@ class ChatCompletionProvider:
                 },
                 json={
                     "model": self.config.model,
-                    "temperature": self.config.temperature,
                     "messages": messages,
                     "response_format": {"type": "json_object"},
+                    **({"temperature": self.config.temperature} if self.config.temperature is not None else {}),
                 },
                 timeout=self.config.timeout,
             )

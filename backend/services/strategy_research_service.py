@@ -300,7 +300,7 @@ def create_pool_ai_overview(
         if cached is not None:
             return cached
 
-    provider = build_provider({**dict(options or {}), "temperature": 0.05})
+    provider = build_provider(options)
     content = provider.complete(
         [
             {"role": "system", "content": AI_OVERVIEW_SYSTEM_PROMPT},

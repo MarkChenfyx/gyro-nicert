@@ -66,6 +66,12 @@ function buildSteps(events: AgentEvent[]): Step[] {
   const tools = new Map<string, Extract<Step, { kind: "tool" }>>();
   for (const event of events) {
     const key = `e${event.seq}`;
+    if (event.type === "user") {
+      // A new turn means anything still open from the previous one was interrupted.
+      for (const step of tools.values()) {
+        if (step.status === "running") Object.assign(step, { status: "error", error: "这一步被中断，没有完成" });
+      }
+    }
     if (event.type === "user" || event.type === "assistant") {
       steps.push({ kind: event.type, key, text: String(event.content || ""), planMode: Boolean(event.plan_mode) });
     } else if (event.type === "tool_call") {
@@ -140,7 +146,13 @@ function resultChips(tool: string, result: any): Chip[] {
     case "backtest_strategy":
       return [{ label: "区间", value: String(result.summary?.period || "") }, ...summaryChips(result.summary)];
     case "evaluate_holdout":
-      return [{ label: "测试集", value: String(result.summary?.period || "") }, ...summaryChips(result.summary)];
+      return [
+        { label: "研究期", value: String(result.research?.period || "") },
+        { label: "收益", value: pct(result.research?.unit_return_pct), tone: tone(result.research?.unit_return_pct) },
+        { label: "Sharpe", value: num(result.research?.sharpe), tone: tone(result.research?.sharpe) },
+        { label: "测试集", value: String(result.holdout?.period || "") },
+        ...summaryChips(result.holdout)
+      ];
     case "run_optimization":
       return [
         { label: "组合数", value: String(result.candidates ?? "—") },
@@ -171,7 +183,10 @@ function resultChips(tool: string, result: any): Chip[] {
 
 // Pages a call will touch before its result exists, so "follow" mode can switch there right away.
 function hintFromCall(tool: string, args: Record<string, any>): AgentUiHint | null {
-  if (["run_optimization", "get_backtest_details", "get_parameters", "evaluate_holdout"].includes(tool) && args.run_id) {
+  if (tool === "evaluate_holdout" && args.pool_item_id) {
+    return { page: "pool", pool_item_id: String(args.pool_item_id) };
+  }
+  if (["run_optimization", "get_backtest_details", "get_parameters"].includes(tool) && args.run_id) {
     return { page: "optimize", run_id: String(args.run_id) };
   }
   if (["run_parameter_heatmap", "run_walk_forward"].includes(tool) && args.pool_item_id) {
@@ -490,7 +505,9 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
       onActivity(null);
       return;
     }
-    const running = [...steps].reverse().find((step) => step.kind === "tool" && step.status === "running") as Extract<Step, { kind: "tool" }> | undefined;
+    // Only the current turn counts: a step left open by an earlier, interrupted turn is not what the agent is doing now.
+    const lastUser = steps.map((step) => step.kind).lastIndexOf("user");
+    const running = steps.slice(lastUser + 1).reverse().find((step) => step.kind === "tool" && step.status === "running") as Extract<Step, { kind: "tool" }> | undefined;
     if (session.status === "waiting_confirmation") onActivity({ label: "研究助手在等你确认" });
     else if (running) onActivity({ label: `研究助手正在${TOOL_LABELS[running.tool] || running.tool}`, detail: argsText(running.tool, running.args), heavy: HEAVY_TOOLS.has(running.tool) });
     else onActivity({ label: "研究助手正在思考下一步" });

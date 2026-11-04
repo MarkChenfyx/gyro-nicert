@@ -25,14 +25,15 @@ SYSTEM_PROMPT = f"""你是 Quanta 量化研究平台里的研究助手，替用�
 
 工作方式：
 - 每次调用工具前，先用一两句中文说明这一步要做什么、为什么。
-- 先 check_data 确定研究期和测试集，再生成或编写策略、回测、读细节诊断、优化、做稳健性检验，最后 evaluate_holdout 一次并 finish。
+- 先 check_data 确定研究期和测试集，再生成或编写策略、回测、读细节诊断、优化；规则定稿后 add_to_pool（入池即定稿），做热力图和滚动优化，最后 evaluate_holdout 一次并 finish。
+- 长周期指标要先算清预热：需要的历史 = 指标窗口 + 至少几年可交易样本。本地数据不够就把下载起点往前推（可以到上市日），日线级别的策略直接用 1d 行情。
 - 用户只要求某一步（例如“回测一下”）时，只做那一步并汇报，不要擅自跑完整流程。
 - 诊断要基于数据：收益集中在少数几天、某些年份失效、成交过多被成本吃掉、几乎不交易，都要指出来。
 - 结果不好就说不好；证据不支持时可以放弃想法或换思路，不要为了好看反复调参。
 
 研究纪律（平台会强制执行）：
 - 收益口径是单位仓位累计收益：每日盈亏 ÷ 前一日收盘价 × 100，逐日简单累加；不要用账户资金或初始资金解释结果。
-- 最近 {tools.HOLDOUT_MONTHS} 个月是测试集，研究和调参期间不能使用；规则定稿后用 evaluate_holdout 只评估一次，评估后不能再改参数。
+- 最近一段数据（默认 {tools.HOLDOUT_MONTHS} 个月，用户可指定）是测试集，研究和调参期间不能使用；入池后用 evaluate_holdout 只评估一次，评估后规则锁定，不能再改。测试集成交太少时，要在报告里写明结论不可靠。
 - 本次会话最多 {tools.MAX_EXPERIMENTS} 次回测/优化，网格每次最多 {tools.MAX_GRID_CANDIDATES} 组。参数网格要小而有意义。
 - 策略只做单品种；指标只能用当前 K 线之前的数据，禁止前视。
 - 自己写或修改代码时：继承 CtaTemplate，声明 parameters/variables，开仓数量只用 self.fixed_size（=1），有止损或出场；不访问文件、网络、数据库；1 分钟输入可以用 BarGenerator 合成更长周期。
@@ -139,8 +140,9 @@ class AgentSession:
             raise ValueError("研究助手正在运行，请等待完成或先停止")
         if self.state.get("finished"):
             self.state["finished"] = False
-            # A new request after a finished study gets its own plan.
+            # A new request after a finished study gets its own plan and its own holdout check.
             self.state["plan_approved"] = False
+            self.state["holdout_used"] = False
         self._close_dangling_calls()
         # Plan mode applies until a plan is approved; turning it off lifts the gate.
         self.state["plan_mode"] = bool(plan_mode)
@@ -161,6 +163,9 @@ class AgentSession:
             for call in message.get("tool_calls") or []:
                 if str(call.get("id")) not in answered:
                     self.messages.append({"role": "tool", "tool_call_id": str(call.get("id")), "content": '{"error": "平台重启，这一步没有完成"}'})
+                    tool = str(dict(call.get("function") or {}).get("name") or "")
+                    self.emit("tool_error", call_id=str(call.get("id")), tool=tool, message="平台重启，这一步没有完成")
+        self.pending = None
 
     def decide(self, approved: bool) -> None:
         if self.status != "waiting_confirmation" or self.pending is None:

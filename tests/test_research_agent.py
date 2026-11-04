@@ -24,6 +24,7 @@ def test_research_window_reserves_last_six_months(coverage):
     state: dict = {}
     window = tools.research_window(state, "511380.SSE", "1m")
     assert window == {
+        "holdout_months": 6,
         "data_start": "2020-01-02",
         "research_end": "2026-03-11",
         "holdout_start": "2026-03-12",
@@ -52,7 +53,43 @@ def test_grid_size_counts_inclusive_steps_and_rejects_bad_ranges():
 
 def test_holdout_can_only_be_evaluated_once():
     with pytest.raises(tools.ToolError):
-        tools.tool_evaluate_holdout({"holdout_used": True, "runs": {"r1": {}}}, run_id="r1")
+        tools.tool_evaluate_holdout({"holdout_used": True, "pool_items": {"p1": {"run_id": "r1"}}}, pool_item_id="p1")
+
+
+def test_holdout_length_is_configurable(coverage):
+    window = tools.research_window({}, "511380.SSE", "1m", holdout_months=12)
+    assert (window["research_end"], window["holdout_months"]) == ("2025-09-11", 12)
+    with pytest.raises(tools.ToolError):
+        tools.research_window({}, "511380.SSE", "1m", holdout_months=48)
+
+
+def test_holdout_is_scored_on_one_continuous_rerun_and_then_locks(monkeypatch, coverage):
+    daily = [
+        {"date": "2026-03-10", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 0.1},
+        {"date": "2026-03-11", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 0.2},
+        {"date": "2026-03-12", "close_price": 10.0, "pre_close": 10.0, "net_pnl": -0.3},
+    ]
+    trades = [{"datetime": "2026-03-11T10:00:00"}, {"datetime": "2026-03-12T10:00:00"}]
+    calls = []
+    monkeypatch.setattr(tools, "run_isolated", lambda name, kwargs, timeout: calls.append(name) or {"daily_results": daily, "trades": trades})
+    state = {"runs": {"r1": {"vt_symbol": "511380.SSE", "interval": "1m", "strategy_name": "s"}}, "pool_items": {"p1": {"run_id": "r1"}}}
+
+    result = tools.tool_evaluate_holdout(state, pool_item_id="p1")
+
+    assert calls == ["pool_rerun"]
+    assert result["holdout_start"] == "2026-03-12"
+    assert result["research"]["unit_return_pct"] == pytest.approx(3.0)
+    assert result["holdout"]["unit_return_pct"] == pytest.approx(-3.0)
+    assert result["holdout"]["trade_count"] == 1
+    assert any("样本太少" in note for note in result["notes"])
+    with pytest.raises(tools.ToolError, match="锁定"):
+        tools.execute_tool("run_optimization", {"run_id": "r1", "parameter_ranges": {}}, state)
+    assert tools.execute_tool("finish", {"report": "r", "verdict": "观察"}, state)["verdict"] == "观察"
+
+
+def test_holdout_requires_a_pool_snapshot():
+    with pytest.raises(tools.ToolError, match="add_to_pool"):
+        tools.tool_evaluate_holdout({"runs": {"r1": {}}}, pool_item_id="p_missing")
 
 
 def test_summary_uses_unit_position_returns():

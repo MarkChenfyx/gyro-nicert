@@ -536,7 +536,10 @@ export default function ParameterOptimizationPage({
     const requestedRunId = String(taskRunNavigation?.runId || lastResearch?.baseline?.run?.run_id || "");
     refreshRuns(requestedRunId || undefined)
       .then(() => {
-        if (taskRunNavigation) onTaskRunApplied(taskRunNavigation.requestId);
+        if (!taskRunNavigation) return;
+        // Navigating to the run already on screen (e.g. after the agent optimizes it) must still pick up new variants.
+        if (taskRunNavigation.runId === runId) loadRunContext(runId).catch((error) => message.error(String(error)));
+        onTaskRunApplied(taskRunNavigation.requestId);
       })
       .catch((error) => message.error(String(error)));
   }, [lastResearch?.baseline?.run?.run_id, taskRunNavigation?.requestId]);

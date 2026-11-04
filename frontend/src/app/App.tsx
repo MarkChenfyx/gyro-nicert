@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ConfigProvider, message } from "antd";
 import { listPool, listTasks } from "../api";
 import Sidebar from "../components/Sidebar";
+import AgentPanel, { AgentActivity, AgentUiHint } from "../components/AgentPanel";
 import LaunchFlowPage from "../pages/LaunchFlowPage";
 import StrategyGenerationPage from "../pages/StrategyGenerationPage";
 import ParameterOptimizationPage from "../pages/ParameterOptimizationPage";
@@ -20,6 +21,7 @@ import {
   taskTargetPage
 } from "./shared";
 
+const AGENT_OPEN_STORAGE_KEY = "quanta.agent_panel_open";
 const CachedLaunchFlowPage = memo(LaunchFlowPage);
 const CachedStrategyGenerationPage = memo(StrategyGenerationPage);
 const CachedParameterOptimizationPage = memo(ParameterOptimizationPage);
@@ -125,6 +127,14 @@ export default function App() {
     error: null
   });
   const [displayWorkflowProgress, setDisplayWorkflowProgress] = useState(0);
+  const [agentOpen, setAgentOpen] = useState(() => {
+    try {
+      return window.localStorage.getItem(AGENT_OPEN_STORAGE_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [agentActivity, setAgentActivity] = useState<AgentActivity>(null);
   const displayWorkflowStartedAtRef = useRef("");
 
   const openPage = useCallback((nextPage: PageKey) => {
@@ -235,6 +245,24 @@ export default function App() {
     openPage(targetPage);
   }, [navigateToOptimizationRun, navigateToResearch, openPage]);
 
+  const handleAgentNavigate = useCallback((hint: AgentUiHint) => {
+    if (hint.page === "optimize" && hint.run_id) navigateToOptimizationRun(hint.run_id);
+    else if (hint.page === "pool" && hint.pool_item_id) navigateToPool(hint.pool_item_id, "");
+    else if (hint.page === "research" && hint.pool_item_id) navigateToResearch(hint.pool_item_id);
+  }, [navigateToOptimizationRun, navigateToPool, navigateToResearch]);
+
+  const handleAgentPoolChanged = useCallback(() => {
+    refreshPool().catch(() => undefined);
+  }, [refreshPool]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AGENT_OPEN_STORAGE_KEY, agentOpen ? "1" : "0");
+    } catch {
+      // Remembering the panel state is a convenience only.
+    }
+  }, [agentOpen]);
+
   const handleTaskRunApplied = useCallback((requestId: number) => {
     setTaskRunNavigation((current) => current?.requestId === requestId ? null : current);
   }, []);
@@ -266,7 +294,12 @@ export default function App() {
     refreshPool().catch((error) => message.error(String(error)));
   }, []);
 
-  const hasActiveTasks = tasks.some((task) => ["running", "queued"].includes(String(task.status).toLowerCase()));
+  // The task the agent's current heavy step started: the newest running platform task.
+  const agentTask = agentActivity?.heavy
+    ? tasks.find((task) => String(task.status).toLowerCase() === "running") || null
+    : null;
+
+  const hasActiveTasks = Boolean(agentActivity) || tasks.some((task) => ["running", "queued"].includes(String(task.status).toLowerCase()));
 
   useEffect(() => {
     let disposed = false;
@@ -308,7 +341,7 @@ export default function App() {
 
   return (
     <ConfigProvider theme={APP_THEME}>
-      <div className="shell">
+      <div className={`shell${agentOpen ? " agent-open" : ""}`}>
         <Sidebar
           page={page}
           onPageChange={openPage}
@@ -320,6 +353,18 @@ export default function App() {
           workflowProgress={displayWorkflowProgress}
         />
         <main className="workspace">
+          {agentActivity && (
+            <div className="agent-activity" role="status">
+              <div className="agent-activity-row">
+                <span className="agent-activity-pulse" />
+                <strong>{agentActivity.label}</strong>
+                {agentActivity.detail && <span>{agentActivity.detail}</span>}
+                {agentTask && <em>{Math.round(Number(agentTask.progress || 0) * 100)}% · {agentTask.message}</em>}
+                {!agentOpen && <button type="button" onClick={() => setAgentOpen(true)}>打开研究助手</button>}
+              </div>
+              {agentTask && <div className="agent-activity-bar"><span style={{ width: `${Math.max(3, Math.round(Number(agentTask.progress || 0) * 100))}%` }} /></div>}
+            </div>
+          )}
           {visitedPages.has("launch") && (
             <div hidden={page !== "launch"}>
               <CachedLaunchFlowPage
@@ -376,6 +421,16 @@ export default function App() {
             </div>
           )}
         </main>
+        <AgentPanel
+          open={agentOpen}
+          onClose={() => setAgentOpen(false)}
+          onNavigate={handleAgentNavigate}
+          onActivity={setAgentActivity}
+          onPoolChanged={handleAgentPoolChanged}
+        />
+        {!agentOpen && (
+          <button type="button" className="agent-fab" onClick={() => setAgentOpen(true)}>研究助手</button>
+        )}
       </div>
     </ConfigProvider>
   );

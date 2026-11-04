@@ -1,0 +1,542 @@
+import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Input, Modal, Select, Switch, Tag, Tooltip, message } from "antd";
+import {
+  AgentEvent,
+  AgentSession,
+  confirmAgentAction,
+  createAgentSession,
+  getAgentSession,
+  listAgentSessions,
+  sendAgentMessage,
+  stopAgentSession
+} from "../api";
+
+export type AgentUiHint = { page: "optimize" | "pool" | "research"; run_id?: string; pool_item_id?: string };
+export type AgentActivity = { label: string; detail?: string; heavy?: boolean } | null;
+
+const ACTIVE = new Set(["running", "waiting_confirmation"]);
+// Tools that start a platform task with its own progress, shown in the workspace activity bar.
+const HEAVY_TOOLS = new Set(["backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
+const POLL_MS = 1500;
+
+const TOOL_LABELS: Record<string, string> = {
+  list_symbols: "查看本地行情",
+  check_data: "检查数据并划分测试集",
+  download_data: "下载行情",
+  generate_strategy: "生成策略代码",
+  backtest_strategy: "回测策略",
+  get_backtest_details: "读取回测细节",
+  get_parameters: "读取可优化参数",
+  run_optimization: "参数优化",
+  add_to_pool: "加入策略池",
+  run_parameter_heatmap: "参数热力图",
+  run_walk_forward: "滚动优化检验",
+  evaluate_holdout: "测试集评估",
+  finish: "提交研究报告"
+};
+
+const DETAIL_LABELS: Record<string, string> = { monthly: "月度收益", extreme_days: "最好/最差交易日", trades: "成交结构" };
+
+const STATUS_TEXT: Record<string, string> = {
+  idle: "等待指令",
+  running: "研究中",
+  waiting_confirmation: "等待确认",
+  finished: "研究完成",
+  stopped: "已停止",
+  error: "出错",
+  interrupted: "已中断"
+};
+
+const EXAMPLES = [
+  "帮我研究 511380：用 1 分钟数据合成 30 分钟 K 线，做唐奇安通道突破做多 + ATR 止损，完整做完研究并写报告。",
+  "看看本地有哪些标的的行情数据。",
+  "在 518880 上做一个 RSI 超跌反弹策略，回测并诊断问题，先不用优化。"
+];
+
+type Step =
+  | { kind: "user" | "assistant"; key: string; text: string }
+  | { kind: "tool"; key: string; callId: string; tool: string; args: Record<string, any>; status: "running" | "done" | "error" | "rejected"; result?: any; ui?: AgentUiHint | null; error?: string; confirm?: "pending" | "approved" | "rejected" }
+  | { kind: "report"; key: string; verdict: string; report: string }
+  | { kind: "notice"; key: string; text: string; tone: "error" | "info" };
+
+function buildSteps(events: AgentEvent[]): Step[] {
+  const steps: Step[] = [];
+  const tools = new Map<string, Extract<Step, { kind: "tool" }>>();
+  for (const event of events) {
+    const key = `e${event.seq}`;
+    if (event.type === "user" || event.type === "assistant") {
+      steps.push({ kind: event.type, key, text: String(event.content || "") });
+    } else if (event.type === "tool_call") {
+      const step: Extract<Step, { kind: "tool" }> = { kind: "tool", key, callId: event.call_id, tool: event.tool, args: event.arguments || {}, status: "running" };
+      tools.set(event.call_id, step);
+      steps.push(step);
+    } else if (event.type === "tool_result" || event.type === "tool_error" || event.type === "confirm_request" || event.type === "confirm_result") {
+      const step = tools.get(event.call_id);
+      if (!step) continue;
+      if (event.type === "tool_result") Object.assign(step, { status: "done", result: event.result, ui: event.ui });
+      if (event.type === "tool_error") Object.assign(step, { status: "error", error: event.message });
+      if (event.type === "confirm_request") step.confirm = "pending";
+      if (event.type === "confirm_result") {
+        step.confirm = event.approved ? "approved" : "rejected";
+        if (!event.approved) step.status = "rejected";
+      }
+    } else if (event.type === "report") {
+      steps.push({ kind: "report", key, verdict: String(event.verdict || ""), report: String(event.report || "") });
+    } else if (event.type === "error") {
+      steps.push({ kind: "notice", key, text: `出错：${event.message}`, tone: "error" });
+    } else if (event.type === "status" && event.message) {
+      steps.push({ kind: "notice", key, text: String(event.message), tone: "info" });
+    }
+  }
+  return steps;
+}
+
+function pct(value: any, digits = 2) {
+  const number = Number(value);
+  return Number.isFinite(number) ? `${number >= 0 ? "+" : ""}${number.toFixed(digits)}%` : "—";
+}
+
+function num(value: any, digits = 2) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(digits) : "—";
+}
+
+type Chip = { label: string; value: string; tone?: "good" | "bad" };
+
+function tone(value: any): Chip["tone"] {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number === 0) return undefined;
+  return number > 0 ? "good" : "bad";
+}
+
+function summaryChips(summary: any): Chip[] {
+  if (!summary) return [];
+  return [
+    { label: "单位仓位收益", value: pct(summary.unit_return_pct), tone: tone(summary.unit_return_pct) },
+    { label: "超额", value: pct(summary.excess_return_pct), tone: tone(summary.excess_return_pct) },
+    { label: "最大回撤", value: pct(summary.unit_max_drawdown_pct) },
+    { label: "Sharpe", value: num(summary.sharpe), tone: tone(summary.sharpe) },
+    { label: "成交", value: String(summary.trade_count ?? "—") }
+  ];
+}
+
+function resultChips(tool: string, result: any): Chip[] {
+  if (!result) return [];
+  switch (tool) {
+    case "check_data":
+      return [
+        { label: "研究期", value: `${result.data_start} ～ ${result.research_end}` },
+        { label: "测试集", value: `${result.holdout_start} ～ ${result.holdout_end}` }
+      ];
+    case "list_symbols":
+      return [{ label: "标的数", value: String((result.items || []).length) }];
+    case "generate_strategy":
+      return [
+        { label: "策略", value: String(result.strategy_name || result.class_name || "") },
+        { label: "参数", value: Object.keys(result.parameters || {}).join("、") || "—" }
+      ];
+    case "backtest_strategy":
+      return [{ label: "区间", value: String(result.summary?.period || "") }, ...summaryChips(result.summary)];
+    case "evaluate_holdout":
+      return [{ label: "测试集", value: String(result.summary?.period || "") }, ...summaryChips(result.summary)];
+    case "run_optimization":
+      return [
+        { label: "组合数", value: String(result.candidates ?? "—") },
+        { label: "正分比例", value: result.positive_score_ratio == null ? "—" : `${Math.round(result.positive_score_ratio * 100)}%` },
+        { label: "最优参数", value: Object.entries(result.best_parameters || {}).filter(([name]) => name !== "fixed_size").map(([name, value]) => `${name}=${value}`).join("  ") },
+        ...summaryChips(result.best_summary)
+      ];
+    case "get_parameters":
+      return [{ label: "可优化参数", value: (result.parameters || []).map((item: any) => `${item.name}=${item.current}`).join("  ") || "—" }];
+    case "add_to_pool":
+      return [{ label: "快照", value: String(result.name || result.pool_item_id) }];
+    case "run_parameter_heatmap":
+      return [
+        { label: "稳定性", value: String(result.stability?.label || "—") },
+        { label: "Sharpe 为正", value: result.stability?.positive_ratio == null ? "—" : `${Math.round(result.stability.positive_ratio * 100)}%` },
+        { label: "网格", value: `${result.cells} 组` }
+      ];
+    case "run_walk_forward":
+      return [
+        { label: "窗口", value: String(result.window_count ?? "—") },
+        { label: "滚动样本外 Sharpe", value: num(result.rolling_out_of_sample?.sharpe), tone: tone(result.rolling_out_of_sample?.sharpe) },
+        { label: "固定参数 Sharpe", value: num(result.fixed_parameters_same_windows?.sharpe), tone: tone(result.fixed_parameters_same_windows?.sharpe) }
+      ];
+    default:
+      return [];
+  }
+}
+
+// Pages a call will touch before its result exists, so "follow" mode can switch there right away.
+function hintFromCall(tool: string, args: Record<string, any>): AgentUiHint | null {
+  if (["run_optimization", "get_backtest_details", "get_parameters", "evaluate_holdout"].includes(tool) && args.run_id) {
+    return { page: "optimize", run_id: String(args.run_id) };
+  }
+  if (["run_parameter_heatmap", "run_walk_forward"].includes(tool) && args.pool_item_id) {
+    return { page: "research", pool_item_id: String(args.pool_item_id) };
+  }
+  return null;
+}
+
+function argsText(tool: string, args: Record<string, any>) {
+  if (tool === "get_backtest_details") return DETAIL_LABELS[args.aspect] || args.aspect;
+  if (tool === "backtest_strategy") return [args.strategy_name, args.vt_symbol, args.start_date && `${args.start_date} 起`].filter(Boolean).join(" · ");
+  if (tool === "check_data" || tool === "download_data") return [args.vt_symbol, args.interval].filter(Boolean).join(" · ");
+  if (tool === "run_optimization" || tool === "run_parameter_heatmap" || tool === "run_walk_forward") {
+    return Object.entries(args.parameter_ranges || {}).map(([name, spec]: [string, any]) => `${name} ${spec.low}~${spec.high}/${spec.step}`).join("  ");
+  }
+  if (tool === "generate_strategy") return String(args.idea || "").slice(0, 60);
+  return "";
+}
+
+function inline(text: string): ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith("`") && part.endsWith("`")) return <code key={index}>{part.slice(1, -1)}</code>;
+    return <Fragment key={index}>{part}</Fragment>;
+  });
+}
+
+// Just enough Markdown for agent replies and reports: headings, lists, tables, bold and code.
+function Markdown({ text }: { text: string }) {
+  const blocks: ReactNode[] = [];
+  const lines = text.replace(/\r/g, "").split("\n");
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (heading) {
+      const level = Math.min(heading[1].length + 2, 6);
+      const Tag = `h${level}` as keyof JSX.IntrinsicElements;
+      blocks.push(<Tag key={index}>{inline(heading[2])}</Tag>);
+      index += 1;
+      continue;
+    }
+    if (line.trim().startsWith("|")) {
+      const rows: string[][] = [];
+      while (index < lines.length && lines[index].trim().startsWith("|")) {
+        const cells = lines[index].trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+        if (!cells.every((cell) => /^:?-{2,}:?$/.test(cell))) rows.push(cells);
+        index += 1;
+      }
+      blocks.push(
+        <table key={index} className="agent-md-table">
+          <thead><tr>{rows[0]?.map((cell, cellIndex) => <th key={cellIndex}>{inline(cell)}</th>)}</tr></thead>
+          <tbody>{rows.slice(1).map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={cellIndex}>{inline(cell)}</td>)}</tr>)}</tbody>
+        </table>
+      );
+      continue;
+    }
+    if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
+      const ordered = /^\s*\d+\./.test(line);
+      const items: string[] = [];
+      while (index < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[index])) {
+        items.push(lines[index].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+        index += 1;
+      }
+      const List = ordered ? "ol" : "ul";
+      blocks.push(<List key={index}>{items.map((item, itemIndex) => <li key={itemIndex}>{inline(item)}</li>)}</List>);
+      continue;
+    }
+    const paragraph: string[] = [];
+    while (index < lines.length && lines[index].trim() && !/^(#{1,4}\s|\s*\||\s*([-*]|\d+\.)\s)/.test(lines[index])) {
+      paragraph.push(lines[index]);
+      index += 1;
+    }
+    blocks.push(<p key={index}>{inline(paragraph.join(" "))}</p>);
+  }
+  return <div className="agent-md">{blocks}</div>;
+}
+
+function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
+  step: Extract<Step, { kind: "tool" }>;
+  sessionStatus: string;
+  onNavigate: (hint: AgentUiHint) => void;
+  onConfirm: (approved: boolean) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const running = step.status === "running" && ACTIVE.has(sessionStatus) && step.confirm !== "pending";
+  const chips = resultChips(step.tool, step.result);
+  const detail = argsText(step.tool, step.args);
+  if (step.tool === "finish") return null;
+  return (
+    <div className={`agent-tool is-${step.status}${running ? " is-live" : ""}`}>
+      <div className="agent-tool-head">
+        <span className="agent-tool-dot" />
+        <span className="agent-tool-name">{TOOL_LABELS[step.tool] || step.tool}</span>
+        {running && <span className="agent-tool-state">运行中…</span>}
+        {step.status === "error" && <span className="agent-tool-state is-error">失败</span>}
+        {step.status === "rejected" && <span className="agent-tool-state is-error">已拒绝</span>}
+        {step.ui && <Button size="small" type="link" className="agent-tool-open" onClick={() => onNavigate(step.ui!)}>查看</Button>}
+      </div>
+      {detail && <div className="agent-tool-args">{detail}</div>}
+      {chips.length > 0 && (
+        <div className="agent-chips">
+          {chips.map((chip) => (
+            <span key={chip.label} className={`agent-chip${chip.tone ? ` is-${chip.tone}` : ""}`}>
+              <em>{chip.label}</em>{chip.value}
+            </span>
+          ))}
+        </div>
+      )}
+      {step.result?.notes?.length > 0 && <div className="agent-tool-note">{step.result.notes.join("；")}</div>}
+      {step.error && <div className="agent-tool-note is-error">{step.error}</div>}
+      {step.confirm === "pending" && sessionStatus === "waiting_confirmation" && (
+        <div className="agent-confirm">
+          <span>研究助手请求{TOOL_LABELS[step.tool] || step.tool}，需要你确认。</span>
+          <div>
+            <Button size="small" onClick={() => onConfirm(false)}>拒绝</Button>
+            <Button size="small" type="primary" onClick={() => onConfirm(true)}>确认</Button>
+          </div>
+        </div>
+      )}
+      {(step.result || Object.keys(step.args).length > 0) && (
+        <button type="button" className="agent-tool-toggle" onClick={() => setExpanded((value) => !value)}>
+          {expanded ? "收起原始数据" : "原始数据"}
+        </button>
+      )}
+      {expanded && <pre className="agent-tool-raw">{JSON.stringify(step.result ? { arguments: step.args, result: step.result } : { arguments: step.args }, null, 2)}</pre>}
+    </div>
+  );
+}
+
+export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPoolChanged }: {
+  open: boolean;
+  onClose: () => void;
+  onNavigate: (hint: AgentUiHint) => void;
+  onActivity: (activity: AgentActivity) => void;
+  onPoolChanged: () => void;
+}) {
+  const [sessions, setSessions] = useState<AgentSession[]>([]);
+  const [session, setSession] = useState<AgentSession | null>(null);
+  const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [autoNavigate, setAutoNavigate] = useState(true);
+  const [reportOpen, setReportOpen] = useState<string | null>(null);
+  const lastSeqRef = useRef(-1);
+  const listRef = useRef<HTMLDivElement>(null);
+  const autoNavigateRef = useRef(autoNavigate);
+  autoNavigateRef.current = autoNavigate;
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      setSessions((await listAgentSessions()).items || []);
+    } catch {
+      // The panel still works for the current session if the history list fails.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) void refreshSessions();
+  }, [open, refreshSessions]);
+
+  const applyEvents = useCallback((incoming: AgentEvent[], live: boolean) => {
+    if (!incoming.length) return;
+    lastSeqRef.current = incoming[incoming.length - 1].seq;
+    setEvents((current) => [...current, ...incoming]);
+    if (!live) return;
+    for (const event of incoming) {
+      if (event.type === "tool_call" && autoNavigateRef.current) {
+        const hint = hintFromCall(event.tool, event.arguments || {});
+        if (hint) onNavigate(hint);
+      }
+      if (event.type !== "tool_result") continue;
+      if (event.tool === "add_to_pool") onPoolChanged();
+      if (event.ui && autoNavigateRef.current) onNavigate(event.ui as AgentUiHint);
+    }
+  }, [onNavigate, onPoolChanged]);
+
+  const openSession = useCallback(async (sessionId: string) => {
+    lastSeqRef.current = -1;
+    setEvents([]);
+    const payload = await getAgentSession(sessionId);
+    const { events: loaded = [], ...meta } = payload;
+    setSession(meta);
+    applyEvents(loaded, false);
+  }, [applyEvents]);
+
+  const sessionId = session?.session_id;
+  const sessionActive = session ? ACTIVE.has(session.status) : false;
+
+  useEffect(() => {
+    if (!sessionId || !sessionActive) return;
+    let disposed = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const payload = await getAgentSession(sessionId, lastSeqRef.current);
+        if (disposed) return;
+        const { events: incoming = [], ...meta } = payload;
+        applyEvents(incoming, true);
+        setSession(meta);
+        if (!ACTIVE.has(meta.status)) void refreshSessions();
+      } catch {
+        // Keep polling through brief backend reloads.
+      }
+    }, POLL_MS);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, sessionActive, applyEvents, refreshSessions]);
+
+  useEffect(() => {
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
+  }, [events.length, session?.status]);
+
+  const steps = useMemo(() => buildSteps(events), [events]);
+
+  useEffect(() => {
+    if (!session || !ACTIVE.has(session.status)) {
+      onActivity(null);
+      return;
+    }
+    const running = [...steps].reverse().find((step) => step.kind === "tool" && step.status === "running") as Extract<Step, { kind: "tool" }> | undefined;
+    if (session.status === "waiting_confirmation") onActivity({ label: "研究助手在等你确认" });
+    else if (running) onActivity({ label: `研究助手正在${TOOL_LABELS[running.tool] || running.tool}`, detail: argsText(running.tool, running.args), heavy: HEAVY_TOOLS.has(running.tool) });
+    else onActivity({ label: "研究助手正在思考下一步" });
+  }, [steps, session, onActivity]);
+
+  const send = async (text: string) => {
+    const content = text.trim();
+    if (!content || sending) return;
+    setSending(true);
+    try {
+      if (session && !ACTIVE.has(session.status)) {
+        setSession(await sendAgentMessage(session.session_id, content));
+      } else {
+        lastSeqRef.current = -1;
+        setEvents([]);
+        setSession(await createAgentSession(content));
+      }
+      setDraft("");
+      void refreshSessions();
+    } catch (error) {
+      message.error(String(error instanceof Error ? error.message : error));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const confirm = async (approved: boolean) => {
+    if (!session) return;
+    try {
+      setSession(await confirmAgentAction(session.session_id, approved));
+    } catch (error) {
+      message.error(String(error instanceof Error ? error.message : error));
+    }
+  };
+
+  const stop = async () => {
+    if (!session) return;
+    try {
+      setSession(await stopAgentSession(session.session_id));
+    } catch (error) {
+      message.error(String(error instanceof Error ? error.message : error));
+    }
+  };
+
+  const newSession = () => {
+    setSession(null);
+    setEvents([]);
+    lastSeqRef.current = -1;
+  };
+
+  const tokens = session ? session.usage.prompt_tokens + session.usage.completion_tokens : 0;
+
+  return (
+    <aside className={`agent-panel${open ? " is-open" : ""}`} aria-hidden={!open}>
+      <header className="agent-panel-head">
+        <div className="agent-panel-title">
+          <strong>研究助手</strong>
+          {session && <Tag className={`agent-status is-${session.status}`}>{STATUS_TEXT[session.status] || session.status}</Tag>}
+        </div>
+        <div className="agent-panel-actions">
+          <Tooltip title="开启：主页面跟着研究助手切到它正在使用的功能；关闭：它在后台运行，你可以自由操作">
+            <span className="agent-autonav"><Switch size="small" checked={autoNavigate} onChange={setAutoNavigate} />跟踪</span>
+          </Tooltip>
+          <Button size="small" onClick={newSession}>新会话</Button>
+          <Button size="small" type="text" onClick={onClose} aria-label="收起研究助手">✕</Button>
+        </div>
+      </header>
+      <div className="agent-panel-sub">
+        <Select
+          size="small"
+          className="agent-history"
+          placeholder="历史会话"
+          value={session?.session_id}
+          onChange={(value) => void openSession(value)}
+          options={sessions.map((item) => ({ value: item.session_id, label: `${item.title} · ${STATUS_TEXT[item.status] || item.status}` }))}
+          popupMatchSelectWidth={360}
+        />
+        {session && (
+          <span className="agent-budget">
+            回测 {session.experiments_used}/{session.experiments_limit} · 测试集{session.holdout_used ? "已用" : "未用"} · {Math.round(tokens / 1000)}k tokens
+          </span>
+        )}
+      </div>
+
+      <div className="agent-stream" ref={listRef}>
+        {!session && (
+          <div className="agent-welcome">
+            <p>用中文描述你的研究需求，研究助手会调用平台功能完成回测、诊断、优化和稳健性检验，最后用留出的 6 个月测试集评估一次并写报告。</p>
+            {EXAMPLES.map((example) => (
+              <button key={example} type="button" className="agent-example" onClick={() => setDraft(example)}>{example}</button>
+            ))}
+          </div>
+        )}
+        {steps.map((step) => {
+          if (step.kind === "user") return <div key={step.key} className="agent-msg is-user">{step.text}</div>;
+          if (step.kind === "assistant") return <div key={step.key} className="agent-msg is-assistant"><Markdown text={step.text} /></div>;
+          if (step.kind === "notice") return <div key={step.key} className={`agent-notice is-${step.tone}`}>{step.text}</div>;
+          if (step.kind === "report") {
+            return (
+              <div key={step.key} className="agent-report">
+                <div className="agent-report-head">
+                  <strong>研究报告</strong>
+                  <Tag color={step.verdict === "推荐" ? "green" : step.verdict === "放弃" ? "red" : "gold"}>{step.verdict}</Tag>
+                  <Button size="small" type="link" onClick={() => setReportOpen(step.report)}>全屏查看</Button>
+                </div>
+                <div className="agent-report-body"><Markdown text={step.report} /></div>
+              </div>
+            );
+          }
+          return <ToolCard key={step.key} step={step as Extract<Step, { kind: "tool" }>} sessionStatus={session?.status || ""} onNavigate={onNavigate} onConfirm={(approved) => void confirm(approved)} />;
+        })}
+        {session && session.status === "running" && !steps.some((step) => step.kind === "tool" && step.status === "running") && (
+          <div className="agent-thinking">思考中…</div>
+        )}
+      </div>
+
+      <footer className="agent-input">
+        <Input.TextArea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder={sessionActive ? "研究进行中…" : session ? "继续追问或给出新指令" : "例如：帮我研究 511380 的均线突破策略"}
+          autoSize={{ minRows: 2, maxRows: 6 }}
+          disabled={sessionActive}
+          onPressEnter={(event) => {
+            if (!event.shiftKey) {
+              event.preventDefault();
+              void send(draft);
+            }
+          }}
+        />
+        <div className="agent-input-actions">
+          <span>Enter 发送，Shift+Enter 换行</span>
+          {sessionActive
+            ? <Button danger onClick={() => void stop()}>停止</Button>
+            : <Button type="primary" loading={sending} disabled={!draft.trim()} onClick={() => void send(draft)}>发送</Button>}
+        </div>
+      </footer>
+
+      <Modal open={reportOpen !== null} onCancel={() => setReportOpen(null)} footer={null} width={860} title="研究报告">
+        {reportOpen && <div className="agent-report-full"><Markdown text={reportOpen} /></div>}
+      </Modal>
+    </aside>
+  );
+}

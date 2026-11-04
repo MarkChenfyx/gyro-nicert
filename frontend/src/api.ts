@@ -433,3 +433,48 @@ export function deleteOptimizationCurveSnapshot(snapshotId: string) {
   });
 }
 
+
+export type AgentEvent = {
+  seq: number;
+  at: string;
+  type: "user" | "assistant" | "tool_call" | "tool_result" | "tool_error" | "confirm_request" | "confirm_result" | "report" | "status" | "error";
+  [key: string]: any;
+};
+
+export type AgentSession = {
+  session_id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  status: "idle" | "running" | "waiting_confirmation" | "finished" | "stopped" | "error" | "interrupted";
+  pending: { call_id: string; tool: string; arguments: Record<string, any> } | null;
+  usage: { prompt_tokens: number; completion_tokens: number; model_calls: number };
+  experiments_used: number;
+  experiments_limit: number;
+  holdout_used: boolean;
+  events?: AgentEvent[];
+};
+
+export function listAgentSessions() {
+  return request<{ items: AgentSession[] }>("/api/agent/sessions", { cache: "no-store" });
+}
+
+export function createAgentSession(message: string) {
+  return request<AgentSession>("/api/agent/sessions", { method: "POST", body: JSON.stringify({ message }) });
+}
+
+export function getAgentSession(sessionId: string, after = -1) {
+  return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}?after=${after}`, { cache: "no-store" });
+}
+
+export function sendAgentMessage(sessionId: string, message: string) {
+  return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ message }) });
+}
+
+export function confirmAgentAction(sessionId: string, approved: boolean) {
+  return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/confirm`, { method: "POST", body: JSON.stringify({ approved }) });
+}
+
+export function stopAgentSession(sessionId: string) {
+  return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/stop`, { method: "POST" });
+}

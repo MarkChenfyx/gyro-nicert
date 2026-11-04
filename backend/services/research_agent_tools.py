@@ -506,7 +506,14 @@ def tool_add_to_pool(state: dict[str, Any], run_id: str, variant: str = "baselin
 
     if run_id not in state.get("runs", {}):
         raise ToolError("只能把本次会话创建的 run 加入策略池")
-    item = pool_service.add_variant_to_pool(run_id, variant, note=note or "研究助手加入")
+    run_info = state["runs"][run_id]
+    item = pool_service.add_variant_to_pool(
+        run_id,
+        variant,
+        note=note or "研究助手加入",
+        vt_symbol=run_info["vt_symbol"],
+        strategy_name=run_info["strategy_name"],
+    )
     pool_item_id = str(item.get("pool_item_id"))
     state.setdefault("pool_items", {})[pool_item_id] = {"run_id": run_id, "variant": variant}
     return {"pool_item_id": pool_item_id, "name": item.get("display_name") or item.get("strategy_name")}

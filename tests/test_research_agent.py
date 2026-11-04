@@ -162,3 +162,16 @@ def test_reloaded_session_closes_interrupted_tool_calls(isolated_agent):
     assert reloaded.status == "interrupted"
     reloaded._close_dangling_calls()
     assert reloaded.messages[-1] == {"role": "tool", "tool_call_id": "c1", "content": '{"error": "平台重启，这一步没有完成"}'}
+
+
+def test_pool_research_end_date_cap_only_shortens_window():
+    from backend.services.strategy_research_service import _cap_end_date
+
+    assert _cap_end_date({"end_date": "2026-11-04"}, "2026-03-11")["end_date"] == "2026-03-11"
+    assert _cap_end_date({"end_date": "2025-12-31"}, "2026-03-11")["end_date"] == "2025-12-31"
+    assert _cap_end_date({"end_date": "2026-11-04"}, None)["end_date"] == "2026-11-04"
+
+
+def test_robustness_tools_require_session_pool_item():
+    with pytest.raises(tools.ToolError):
+        tools.tool_run_walk_forward({}, pool_item_id="p_other", parameter_ranges={"a": {"low": 1, "high": 2, "step": 1}})

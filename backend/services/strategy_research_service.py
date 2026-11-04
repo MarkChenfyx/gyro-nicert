@@ -91,6 +91,13 @@ def _parameters_from_detail(detail: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _cap_end_date(config: dict[str, Any], end_date: str | None) -> dict[str, Any]:
+    """Pool snapshots are rerun to the latest bar; callers holding out recent data cap the window here."""
+    if end_date and str(config.get("end_date") or "9999")[:10] > str(end_date)[:10]:
+        return {**config, "end_date": str(end_date)[:10]}
+    return config
+
+
 def _class_name(strategy_code: str, detail: dict[str, Any], inventory: dict[str, Any]) -> str:
     manifest = dict(detail.get("manifest") or {})
     config = dict(detail.get("config") or {})
@@ -367,6 +374,7 @@ def run_pool_parameter_heatmap(
     parameter_ranges: dict[str, Any],
     objective: str = "excess_return",
     max_trials: int = 100,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
     if x_parameter == y_parameter:
         raise ValueError("横轴和纵轴必须选择不同参数")
@@ -388,7 +396,7 @@ def run_pool_parameter_heatmap(
         raise ValueError(f"当前网格共 {total} 组，第一版最多允许 {min(100, max_trials)} 组")
 
     item = dict(detail.get("pool_item") or {})
-    config = dict(detail.get("config") or {})
+    config = _cap_end_date(dict(detail.get("config") or {}), end_date)
     strategy_code = str(detail.get("strategy_code") or "")
     class_name = _class_name(strategy_code, detail, inventory)
     vt_symbol = str(item.get("vt_symbol") or config.get("vt_symbol") or "").strip()

@@ -19,6 +19,7 @@ MAX_EXPERIMENTS = 30
 MAX_GRID_CANDIDATES = 150
 DEFAULT_TIMEOUT_SECONDS = 900
 LONG_TIMEOUT_SECONDS = 3600
+GENERATION_TIMEOUT_SECONDS = 150
 
 # Tools whose effects persist in shared platform data or cost a lot; the user approves each call.
 CONFIRM_TOOLS = {"download_data", "add_to_pool"}
@@ -315,7 +316,7 @@ def _iso_optimize(run_id: str, parameter_ranges: dict[str, Any], objective: str)
     }
 
 
-def _iso_heatmap(pool_item_id: str, x_parameter: str, y_parameter: str, parameter_ranges: dict[str, Any], objective: str) -> dict[str, Any]:
+def _iso_heatmap(pool_item_id: str, x_parameter: str, y_parameter: str, parameter_ranges: dict[str, Any], objective: str, end_date: str) -> dict[str, Any]:
     from backend.services import strategy_research_service
 
     result = strategy_research_service.run_pool_parameter_heatmap(
@@ -324,11 +325,12 @@ def _iso_heatmap(pool_item_id: str, x_parameter: str, y_parameter: str, paramete
         y_parameter=y_parameter,
         parameter_ranges=parameter_ranges,
         objective=objective,
+        end_date=end_date,
     )
-    return {"pool_item_id": pool_item_id, "objective": objective, "stability": result.get("stability"), "cells": len(result.get("grid_summary") or [])}
+    return {"pool_item_id": pool_item_id, "objective": objective, "research_end": end_date, "stability": result.get("stability"), "cells": len(result.get("grid_summary") or [])}
 
 
-def _iso_walk_forward(pool_item_id: str, selected_parameters: list[str], parameter_ranges: dict[str, Any], training_months: int) -> dict[str, Any]:
+def _iso_walk_forward(pool_item_id: str, selected_parameters: list[str], parameter_ranges: dict[str, Any], training_months: int, end_date: str) -> dict[str, Any]:
     from backend.services import walk_forward_research_service
 
     result = walk_forward_research_service.run_pool_walk_forward(
@@ -336,7 +338,9 @@ def _iso_walk_forward(pool_item_id: str, selected_parameters: list[str], paramet
         training_months=training_months,
         selected_parameters=selected_parameters,
         parameter_ranges=parameter_ranges,
+        end_date=end_date,
     )
+
     def brief(metrics: Any) -> dict[str, Any]:
         metrics = dict(metrics or {})
         return {key: metrics.get(key) for key in ("sharpe", "strategy_return", "excess_return", "total_return") if key in metrics}
@@ -352,6 +356,7 @@ def _iso_walk_forward(pool_item_id: str, selected_parameters: list[str], paramet
     ]
     return {
         "pool_item_id": pool_item_id,
+        "research_end": end_date,
         "window_count": result.get("window_count"),
         "rolling_out_of_sample": brief(result.get("metrics")),
         "fixed_parameters_same_windows": brief(result.get("fixed_metrics")),
@@ -422,9 +427,9 @@ def tool_download_data(state: dict[str, Any], vt_symbol: str, start_date: str, e
 def tool_generate_strategy(state: dict[str, Any], idea: str, **_: Any) -> dict[str, Any]:
     from backend.strategy_generation.generation import generate_strategy_from_text
 
-    result = generate_strategy_from_text(idea)
+    result = generate_strategy_from_text(idea, {"timeout": GENERATION_TIMEOUT_SECONDS})
     if not result.get("success"):
-        raise ToolError(f"策略生成失败：{result.get('error')}")
+        raise ToolError(f"策略生成失败：{result.get('error')}。可以按规则自己编写代码后直接 backtest_strategy")
     return {
         "strategy_name": result.get("strategy_name"),
         "class_name": result.get("class_name"),
@@ -505,29 +510,36 @@ def tool_add_to_pool(state: dict[str, Any], run_id: str, variant: str = "baselin
     return {"pool_item_id": pool_item_id, "name": item.get("display_name") or item.get("strategy_name")}
 
 
+def _pool_research_end(state: dict[str, Any], pool_item_id: str) -> str:
+    """Pool snapshots are rerun to today on add, so robustness tools must be capped explicitly."""
+    pool_info = state.get("pool_items", {}).get(pool_item_id)
+    if not pool_info:
+        raise ToolError("只能使用本次会话加入策略池的快照")
+    run_info = state.get("runs", {}).get(pool_info["run_id"]) or {}
+    return research_window(state, run_info["vt_symbol"], run_info["interval"])["research_end"]
+
+
 def tool_run_parameter_heatmap(state: dict[str, Any], pool_item_id: str, x_parameter: str, y_parameter: str, parameter_ranges: dict[str, Any], objective: str = "sharpe", **_: Any) -> dict[str, Any]:
-    if pool_item_id not in state.get("pool_items", {}):
-        raise ToolError("只能对本次会话加入策略池的快照做热力图")
+    end_date = _pool_research_end(state, pool_item_id)
     size = grid_size(parameter_ranges)
     if size > 100:
         raise ToolError(f"热力图最多 100 组，当前 {size} 组")
     consume_experiment(state)
     return run_isolated("heatmap", {
         "pool_item_id": pool_item_id, "x_parameter": x_parameter, "y_parameter": y_parameter,
-        "parameter_ranges": parameter_ranges, "objective": objective,
+        "parameter_ranges": parameter_ranges, "objective": objective, "end_date": end_date,
     }, LONG_TIMEOUT_SECONDS)
 
 
 def tool_run_walk_forward(state: dict[str, Any], pool_item_id: str, parameter_ranges: dict[str, Any], training_months: int = 24, **_: Any) -> dict[str, Any]:
-    if pool_item_id not in state.get("pool_items", {}):
-        raise ToolError("只能对本次会话加入策略池的快照做滚动优化")
+    end_date = _pool_research_end(state, pool_item_id)
     size = grid_size(parameter_ranges)
     if size > 100:
         raise ToolError(f"滚动优化每个窗口最多 100 组，当前 {size} 组")
     consume_experiment(state)
     return run_isolated("walk_forward", {
         "pool_item_id": pool_item_id, "selected_parameters": list(parameter_ranges),
-        "parameter_ranges": parameter_ranges, "training_months": int(training_months),
+        "parameter_ranges": parameter_ranges, "training_months": int(training_months), "end_date": end_date,
     }, LONG_TIMEOUT_SECONDS)
 
 

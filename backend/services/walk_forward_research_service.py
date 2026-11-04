@@ -324,6 +324,7 @@ def run_pool_walk_forward(
     parameter_ranges: dict[str, Any],
     objective: str = "sharpe",
     max_trials: int = 100,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
     objective = str(objective or "sharpe").strip().lower()
     if objective not in ALLOWED_OBJECTIVES:
@@ -363,6 +364,7 @@ def run_pool_walk_forward(
     if not class_name or not vt_symbol:
         raise ValueError("策略池快照缺少可执行类名或标的信息")
 
+    config = strategy_research_service._cap_end_date(config, end_date)
     configured_start = _parse_date(config.get("start_date"), "回测开始日期")
     research_end = _parse_date(config.get("end_date"), "回测结束日期")
     research_start = _parse_date(training_start_date, "训练开始日期") if training_start_date else configured_start

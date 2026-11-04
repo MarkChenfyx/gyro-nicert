@@ -18,6 +18,7 @@ const ACTIVE = new Set(["running", "waiting_confirmation"]);
 // Tools that start a platform task with its own progress, shown in the workspace activity bar.
 const HEAVY_TOOLS = new Set(["backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
 const POLL_MS = 1500;
+const PLAN_MODE_STORAGE_KEY = "quanta.agent_plan_mode";
 
 const TOOL_LABELS: Record<string, string> = {
   list_symbols: "查看本地行情",
@@ -32,6 +33,7 @@ const TOOL_LABELS: Record<string, string> = {
   run_parameter_heatmap: "参数热力图",
   run_walk_forward: "滚动优化检验",
   evaluate_holdout: "测试集评估",
+  propose_plan: "研究计划",
   finish: "提交研究报告"
 };
 
@@ -54,7 +56,7 @@ const EXAMPLES = [
 ];
 
 type Step =
-  | { kind: "user" | "assistant"; key: string; text: string }
+  | { kind: "user" | "assistant"; key: string; text: string; planMode?: boolean }
   | { kind: "tool"; key: string; callId: string; tool: string; args: Record<string, any>; status: "running" | "done" | "error" | "rejected"; result?: any; ui?: AgentUiHint | null; error?: string; confirm?: "pending" | "approved" | "rejected" }
   | { kind: "report"; key: string; verdict: string; report: string }
   | { kind: "notice"; key: string; text: string; tone: "error" | "info" };
@@ -65,7 +67,7 @@ function buildSteps(events: AgentEvent[]): Step[] {
   for (const event of events) {
     const key = `e${event.seq}`;
     if (event.type === "user" || event.type === "assistant") {
-      steps.push({ kind: event.type, key, text: String(event.content || "") });
+      steps.push({ kind: event.type, key, text: String(event.content || ""), planMode: Boolean(event.plan_mode) });
     } else if (event.type === "tool_call") {
       const step: Extract<Step, { kind: "tool" }> = { kind: "tool", key, callId: event.call_id, tool: event.tool, args: event.arguments || {}, status: "running" };
       tools.set(event.call_id, step);
@@ -252,6 +254,48 @@ function Markdown({ text }: { text: string }) {
   return <div className="agent-md">{blocks}</div>;
 }
 
+function PlanView({ plan }: { plan: Record<string, any> }) {
+  const list = (items: any) => (Array.isArray(items) ? items.filter(Boolean).map(String) : []);
+  return (
+    <div className="agent-plan">
+      {plan.goal && <div className="agent-plan-goal">{plan.goal}</div>}
+      <dl>
+        {(plan.vt_symbol || plan.interval) && <><dt>标的</dt><dd>{[plan.vt_symbol, plan.interval].filter(Boolean).join(" · ")}</dd></>}
+        {plan.strategy && <><dt>策略</dt><dd>{plan.strategy}</dd></>}
+        {plan.budget && <><dt>预算</dt><dd>{plan.budget}</dd></>}
+      </dl>
+      {list(plan.steps).length > 0 && (
+        <>
+          <div className="agent-plan-label">步骤</div>
+          <ol>{list(plan.steps).map((item) => <li key={item}>{item}</li>)}</ol>
+        </>
+      )}
+      {list(plan.assumptions).length > 0 && (
+        <>
+          <div className="agent-plan-label">默认假设</div>
+          <ul>{list(plan.assumptions).map((item) => <li key={item}>{item}</li>)}</ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+type SpeechRecognitionLike = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: any) => void) | null;
+  onend: (() => void) | null;
+  onerror: ((event: any) => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+function speechRecognitionClass(): (new () => SpeechRecognitionLike) | null {
+  const scope = window as any;
+  return scope.SpeechRecognition || scope.webkitSpeechRecognition || null;
+}
+
 function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
   step: Extract<Step, { kind: "tool" }>;
   sessionStatus: string;
@@ -262,6 +306,7 @@ function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
   const running = step.status === "running" && ACTIVE.has(sessionStatus) && step.confirm !== "pending";
   const chips = resultChips(step.tool, step.result);
   const detail = argsText(step.tool, step.args);
+  const isPlan = step.tool === "propose_plan";
   if (step.tool === "finish") return null;
   return (
     <div className={`agent-tool is-${step.status}${running ? " is-live" : ""}`}>
@@ -270,10 +315,12 @@ function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
         <span className="agent-tool-name">{TOOL_LABELS[step.tool] || step.tool}</span>
         {running && <span className="agent-tool-state">运行中…</span>}
         {step.status === "error" && <span className="agent-tool-state is-error">失败</span>}
-        {step.status === "rejected" && <span className="agent-tool-state is-error">已拒绝</span>}
+        {step.status === "rejected" && <span className="agent-tool-state is-error">{isPlan ? "需要修改" : "已拒绝"}</span>}
+        {isPlan && step.status === "done" && <span className="agent-tool-state">已确认</span>}
         {step.ui && <Button size="small" type="link" className="agent-tool-open" onClick={() => onNavigate(step.ui!)}>查看</Button>}
       </div>
       {detail && <div className="agent-tool-args">{detail}</div>}
+      {isPlan && <PlanView plan={step.args} />}
       {chips.length > 0 && (
         <div className="agent-chips">
           {chips.map((chip) => (
@@ -287,10 +334,10 @@ function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
       {step.error && <div className="agent-tool-note is-error">{step.error}</div>}
       {step.confirm === "pending" && sessionStatus === "waiting_confirmation" && (
         <div className="agent-confirm">
-          <span>研究助手请求{TOOL_LABELS[step.tool] || step.tool}，需要你确认。</span>
+          <span>{isPlan ? "确认后研究助手开始按计划执行；要调整就点修改，再告诉它怎么改。" : `研究助手请求${TOOL_LABELS[step.tool] || step.tool}，需要你确认。`}</span>
           <div>
-            <Button size="small" onClick={() => onConfirm(false)}>拒绝</Button>
-            <Button size="small" type="primary" onClick={() => onConfirm(true)}>确认</Button>
+            <Button size="small" onClick={() => onConfirm(false)}>{isPlan ? "修改计划" : "拒绝"}</Button>
+            <Button size="small" type="primary" onClick={() => onConfirm(true)}>{isPlan ? "确认执行" : "确认"}</Button>
           </div>
         </div>
       )}
@@ -317,11 +364,59 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [autoNavigate, setAutoNavigate] = useState(true);
+  const [planMode, setPlanMode] = useState(() => {
+    try {
+      return window.localStorage.getItem(PLAN_MODE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [reportOpen, setReportOpen] = useState<string | null>(null);
   const lastSeqRef = useRef(-1);
+  const speechSupported = useMemo(() => Boolean(speechRecognitionClass()), []);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const draftBeforeSpeechRef = useRef("");
+
+  const toggleListening = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const Recognition = speechRecognitionClass();
+    if (!Recognition) return;
+    const recognition = new Recognition();
+    recognition.lang = "zh-CN";
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    draftBeforeSpeechRef.current = draft ? `${draft.trimEnd()} ` : "";
+    recognition.onresult = (event: any) => {
+      let spoken = "";
+      for (let index = 0; index < event.results.length; index += 1) spoken += event.results[index][0].transcript;
+      setDraft(draftBeforeSpeechRef.current + spoken);
+    };
+    recognition.onerror = (event: any) => {
+      if (event?.error === "not-allowed") message.warning("浏览器没有麦克风权限");
+      else if (event?.error && event.error !== "aborted" && event.error !== "no-speech") message.warning(`语音识别失败：${event.error}`);
+    };
+    recognition.onend = () => setListening(false);
+    recognitionRef.current = recognition;
+    recognition.start();
+    setListening(true);
+  };
+
+  useEffect(() => () => recognitionRef.current?.stop(), []);
   const listRef = useRef<HTMLDivElement>(null);
   const autoNavigateRef = useRef(autoNavigate);
   autoNavigateRef.current = autoNavigate;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PLAN_MODE_STORAGE_KEY, planMode ? "1" : "0");
+    } catch {
+      // Remembering the switch is a convenience only.
+    }
+  }, [planMode]);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -404,14 +499,15 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   const send = async (text: string) => {
     const content = text.trim();
     if (!content || sending) return;
+    recognitionRef.current?.stop();
     setSending(true);
     try {
       if (session && !ACTIVE.has(session.status)) {
-        setSession(await sendAgentMessage(session.session_id, content));
+        setSession(await sendAgentMessage(session.session_id, content, planMode));
       } else {
         lastSeqRef.current = -1;
         setEvents([]);
-        setSession(await createAgentSession(content));
+        setSession(await createAgentSession(content, planMode));
       }
       setDraft("");
       void refreshSessions();
@@ -484,13 +580,14 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
         {!session && (
           <div className="agent-welcome">
             <p>用中文描述你的研究需求，研究助手会调用平台功能完成回测、诊断、优化和稳健性检验，最后用留出的 6 个月测试集评估一次并写报告。</p>
+            <p>需求还不确定时打开“规划”：它会先和你确认需求、提交研究计划，你确认后才开始执行。</p>
             {EXAMPLES.map((example) => (
               <button key={example} type="button" className="agent-example" onClick={() => setDraft(example)}>{example}</button>
             ))}
           </div>
         )}
         {steps.map((step) => {
-          if (step.kind === "user") return <div key={step.key} className="agent-msg is-user">{step.text}</div>;
+          if (step.kind === "user") return <div key={step.key} className="agent-msg is-user">{step.planMode && <span className="agent-msg-tag">规划</span>}{step.text}</div>;
           if (step.kind === "assistant") return <div key={step.key} className="agent-msg is-assistant"><Markdown text={step.text} /></div>;
           if (step.kind === "notice") return <div key={step.key} className={`agent-notice is-${step.tone}`}>{step.text}</div>;
           if (step.kind === "report") {
@@ -527,7 +624,19 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
           }}
         />
         <div className="agent-input-actions">
-          <span>Enter 发送，Shift+Enter 换行</span>
+          <Tooltip title="开启：先对话确认需求，提交研究计划，你确认后才开始回测">
+            <span className="agent-autonav"><Switch size="small" checked={planMode} onChange={setPlanMode} />规划</span>
+          </Tooltip>
+          <span className="agent-input-hint">{listening ? "正在听…再点一次麦克风结束" : "Enter 发送，Shift+Enter 换行"}</span>
+          {speechSupported && !sessionActive && (
+            <Tooltip title={listening ? "停止语音输入" : "语音输入"}>
+              <Button className={`agent-mic${listening ? " is-listening" : ""}`} onClick={toggleListening} aria-label="语音输入">
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <path fill="currentColor" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z" />
+                </svg>
+              </Button>
+            </Tooltip>
+          )}
           {sessionActive
             ? <Button danger onClick={() => void stop()}>停止</Button>
             : <Button type="primary" loading={sending} disabled={!draft.trim()} onClick={() => void send(draft)}>发送</Button>}

@@ -175,3 +175,35 @@ def test_pool_research_end_date_cap_only_shortens_window():
 def test_robustness_tools_require_session_pool_item():
     with pytest.raises(tools.ToolError):
         tools.tool_run_walk_forward({}, pool_item_id="p_other", parameter_ranges={"a": {"low": 1, "high": 2, "step": 1}})
+
+
+def test_plan_mode_blocks_research_tools_until_plan_is_approved(coverage):
+    state = {"plan_mode": True}
+    with pytest.raises(tools.ToolError, match="规划模式"):
+        tools.execute_tool("backtest_strategy", {"strategy_name": "x", "strategy_code": "", "vt_symbol": "511380.SSE"}, state)
+    assert tools.execute_tool("check_data", {"vt_symbol": "511380.SSE"}, state)["research_end"] == "2026-03-11"
+
+    tools.execute_tool("propose_plan", {"goal": "g", "vt_symbol": "511380.SSE", "strategy": "s", "steps": ["a"]}, state)
+    assert state["plan_approved"] is True
+
+
+def test_plan_mode_waits_for_plan_confirmation_and_rejection_stops_execution(monkeypatch, isolated_agent):
+    plan = {"goal": "研究 511380", "vt_symbol": "511380.SSE", "strategy": "唐奇安突破", "steps": ["回测"]}
+    provider = FakeProvider([
+        {"content": "我先提交计划。", "tool_calls": [_call("c1", "propose_plan", plan)], "usage": {}},
+        {"content": "好的，你想怎么改？", "tool_calls": [], "usage": {}},
+    ])
+    monkeypatch.setattr(agent, "build_provider", lambda: provider)
+
+    created = agent.create_session("帮我研究一下 511380", plan_mode=True)
+    waiting = _wait(created["session_id"], {"waiting_confirmation"})
+    assert waiting["pending"]["tool"] == "propose_plan"
+    assert any(message["role"] == "system" and "规划模式" in message["content"] for message in provider.seen[0])
+
+    agent.confirm(created["session_id"], approved=False)
+    payload = _wait(created["session_id"], {"idle", "error"})
+
+    assert payload["status"] == "idle"
+    assert payload["plan_approved"] is False
+    tool_message = next(message for message in provider.seen[1] if message["role"] == "tool")
+    assert "修改计划" in json.loads(tool_message["content"])["message"]

@@ -22,7 +22,9 @@ LONG_TIMEOUT_SECONDS = 3600
 GENERATION_TIMEOUT_SECONDS = 150
 
 # Tools whose effects persist in shared platform data or cost a lot; the user approves each call.
-CONFIRM_TOOLS = {"download_data", "add_to_pool"}
+CONFIRM_TOOLS = {"download_data", "add_to_pool", "propose_plan"}
+# Read-only tools allowed in plan mode before the user approves a plan.
+PLANNING_TOOLS = {"list_symbols", "check_data", "propose_plan"}
 
 
 class ToolError(ValueError):
@@ -574,6 +576,13 @@ def tool_evaluate_holdout(state: dict[str, Any], run_id: str, variant: str = "ba
     return {"holdout_run_id": result["run_id"], "source_run_id": run_id, "variant": variant, "parameters": parameters, "summary": result["summary"]}
 
 
+def tool_propose_plan(state: dict[str, Any], **plan: Any) -> dict[str, Any]:
+    # Only reached after the user pressed "确认执行"; a rejection never calls the handler.
+    state["plan_approved"] = True
+    state["plan"] = plan
+    return {"approved": True, "next": "用户已确认计划，按计划执行，完成后 finish"}
+
+
 def tool_finish(state: dict[str, Any], report: str, verdict: str, **_: Any) -> dict[str, Any]:
     state["finished"] = True
     return {"verdict": verdict, "report": report}
@@ -592,6 +601,7 @@ HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "run_parameter_heatmap": tool_run_parameter_heatmap,
     "run_walk_forward": tool_run_walk_forward,
     "evaluate_holdout": tool_evaluate_holdout,
+    "propose_plan": tool_propose_plan,
     "finish": tool_finish,
 }
 
@@ -613,6 +623,8 @@ def execute_tool(name: str, arguments: dict[str, Any], state: dict[str, Any]) ->
     handler = HANDLERS.get(name)
     if handler is None:
         raise ToolError(f"没有这个工具：{name}")
+    if state.get("plan_mode") and not state.get("plan_approved") and name not in PLANNING_TOOLS:
+        raise ToolError("规划模式：研究计划确认前只能查看数据（list_symbols / check_data），请先和用户确认需求，再用 propose_plan 提交计划")
     return handler(state, **arguments)
 
 
@@ -673,6 +685,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             ["pool_item_id", "parameter_ranges"]),
     _schema("evaluate_holdout", "规则定稿后，用最终参数在留出的 6 个月测试集上回测。每个会话只能调用一次。",
             {"run_id": _STR, "variant": _STR}, ["run_id"]),
+    _schema("propose_plan", "规划模式下提交研究计划，由用户确认后才能执行回测等操作。需求还不清楚时先用文字提问，不要急着提交。",
+            {"goal": {**_STR, "description": "一句话研究目标"},
+             "vt_symbol": _STR, "interval": _STR,
+             "strategy": {**_STR, "description": "策略规则：入场、出场、止损、周期合成方式"},
+             "steps": {"type": "array", "items": _STR, "description": "按顺序要做的步骤"},
+             "budget": {**_STR, "description": "预计回测/优化次数和网格规模"},
+             "assumptions": {"type": "array", "items": _STR, "description": "替用户做的默认假设"}},
+            ["goal", "vt_symbol", "strategy", "steps"]),
     _schema("finish", "结束研究并提交报告。",
             {"report": {**_STR, "description": "中文 Markdown 研究报告"},
              "verdict": {"type": "string", "enum": ["推荐", "观察", "放弃"]}},

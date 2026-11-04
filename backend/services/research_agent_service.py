@@ -45,6 +45,13 @@ finish 的报告用中文 Markdown，包含：研究目标、过程（试过什�
 """
 
 
+PLAN_MODE_NOTE = """当前是规划模式：
+- 先理解需求。描述模糊时用文字向用户提 1～3 个最关键的问题（例如标的、周期、策略规则、要做到哪一步），然后结束本轮等待回答；可以先用 list_symbols / check_data 了解数据。
+- 需求清楚后调用 propose_plan 提交研究计划，写清目标、标的、周期、策略规则、步骤、预算和你替用户做的默认假设。
+- 用户确认后再按计划执行；用户选择修改时，停下来问清楚要怎么改。
+- 计划确认前，平台会拒绝回测、优化等工具。"""
+
+
 def _now() -> str:
     return now_beijing().isoformat(timespec="seconds")
 
@@ -91,6 +98,8 @@ class AgentSession:
             "experiments_used": int(self.state.get("experiments_used") or 0),
             "experiments_limit": tools.MAX_EXPERIMENTS,
             "holdout_used": bool(self.state.get("holdout_used")),
+            "plan_mode": bool(self.state.get("plan_mode")),
+            "plan_approved": bool(self.state.get("plan_approved")),
         }
 
     def save(self) -> None:
@@ -125,14 +134,20 @@ class AgentSession:
         return session
 
     # -- control -----------------------------------------------------------
-    def start(self, user_message: str) -> None:
+    def start(self, user_message: str, plan_mode: bool = False) -> None:
         if self.status in ACTIVE_STATUSES:
             raise ValueError("研究助手正在运行，请等待完成或先停止")
         if self.state.get("finished"):
             self.state["finished"] = False
+            # A new request after a finished study gets its own plan.
+            self.state["plan_approved"] = False
         self._close_dangling_calls()
+        # Plan mode applies until a plan is approved; turning it off lifts the gate.
+        self.state["plan_mode"] = bool(plan_mode)
+        if plan_mode and not self.state.get("plan_approved"):
+            self.messages.append({"role": "system", "content": PLAN_MODE_NOTE})
         self.messages.append({"role": "user", "content": user_message})
-        self.emit("user", content=user_message)
+        self.emit("user", content=user_message, plan_mode=bool(plan_mode))
         self._stop = False
         self.status = "running"
         self.save()
@@ -205,7 +220,11 @@ class AgentSession:
         if self._stop:
             result = {"error": "用户已停止研究"}
         elif name in tools.CONFIRM_TOOLS and not self._confirm(call_id, name, arguments):
-            result = {"rejected": True, "message": "用户拒绝了这个操作"}
+            result = (
+                {"rejected": True, "message": "用户想修改计划：停下来，用文字问清楚要怎么改，不要继续执行"}
+                if name == "propose_plan"
+                else {"rejected": True, "message": "用户拒绝了这个操作"}
+            )
         else:
             try:
                 result = tools.execute_tool(name, arguments, self.state)
@@ -265,7 +284,7 @@ def _get(session_id: str) -> AgentSession:
         return session
 
 
-def create_session(message: str) -> dict[str, Any]:
+def create_session(message: str, plan_mode: bool = False) -> dict[str, Any]:
     text = str(message or "").strip()
     if not text:
         raise ValueError("请输入研究需求")
@@ -274,16 +293,16 @@ def create_session(message: str) -> dict[str, Any]:
     session = AgentSession(session_id, text[:40], created_at)
     with _registry_lock:
         _sessions[session_id] = session
-    session.start(text)
+    session.start(text, plan_mode)
     return session.meta()
 
 
-def send_message(session_id: str, message: str) -> dict[str, Any]:
+def send_message(session_id: str, message: str, plan_mode: bool = False) -> dict[str, Any]:
     text = str(message or "").strip()
     if not text:
         raise ValueError("请输入内容")
     session = _get(session_id)
-    session.start(text)
+    session.start(text, plan_mode)
     return session.meta()
 
 

@@ -11,6 +11,7 @@ router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 class AgentMessageRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+    plan_mode: bool = False
 
 
 class AgentConfirmRequest(BaseModel):
@@ -24,7 +25,7 @@ def list_sessions(limit: int = 30) -> dict:
 
 @router.post("/sessions")
 def create_session(payload: AgentMessageRequest) -> dict:
-    return research_agent_service.create_session(payload.message)
+    return research_agent_service.create_session(payload.message, payload.plan_mode)
 
 
 @router.get("/sessions/{session_id}")
@@ -34,7 +35,7 @@ def get_session(session_id: str, after: int = -1) -> dict:
 
 @router.post("/sessions/{session_id}/messages")
 def send_message(session_id: str, payload: AgentMessageRequest) -> dict:
-    return research_agent_service.send_message(session_id, payload.message)
+    return research_agent_service.send_message(session_id, payload.message, payload.plan_mode)
 
 
 @router.post("/sessions/{session_id}/confirm")

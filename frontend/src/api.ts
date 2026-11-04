@@ -452,6 +452,8 @@ export type AgentSession = {
   experiments_used: number;
   experiments_limit: number;
   holdout_used: boolean;
+  plan_mode: boolean;
+  plan_approved: boolean;
   events?: AgentEvent[];
 };
 
@@ -459,16 +461,16 @@ export function listAgentSessions() {
   return request<{ items: AgentSession[] }>("/api/agent/sessions", { cache: "no-store" });
 }
 
-export function createAgentSession(message: string) {
-  return request<AgentSession>("/api/agent/sessions", { method: "POST", body: JSON.stringify({ message }) });
+export function createAgentSession(message: string, planMode = false) {
+  return request<AgentSession>("/api/agent/sessions", { method: "POST", body: JSON.stringify({ message, plan_mode: planMode }) });
 }
 
 export function getAgentSession(sessionId: string, after = -1) {
   return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}?after=${after}`, { cache: "no-store" });
 }
 
-export function sendAgentMessage(sessionId: string, message: string) {
-  return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ message }) });
+export function sendAgentMessage(sessionId: string, message: string, planMode = false) {
+  return request<AgentSession>(`/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ message, plan_mode: planMode }) });
 }
 
 export function confirmAgentAction(sessionId: string, approved: boolean) {

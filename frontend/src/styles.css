@@ -4656,3 +4656,81 @@ textarea:focus-visible {
   background: var(--accent-blue);
   transition: width 0.4s ease;
 }
+
+.agent-msg-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.25);
+  font-size: 11px;
+}
+
+.agent-plan {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.agent-plan-goal {
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-plan dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 10px;
+  margin: 0;
+}
+
+.agent-plan dt {
+  color: var(--muted);
+}
+
+.agent-plan dd {
+  margin: 0;
+}
+
+.agent-plan-label {
+  margin-top: 6px;
+  color: var(--muted);
+}
+
+.agent-plan ol,
+.agent-plan ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
+
+.agent-input-actions {
+  gap: 8px;
+}
+
+.agent-input-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-mic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  padding: 0;
+}
+
+.agent-mic.is-listening {
+  color: #fff;
+  background: var(--danger);
+  border-color: var(--danger);
+  animation: agent-fade 1.2s ease-in-out infinite;
+}

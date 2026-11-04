@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from backend.services import research_agent_service as agent
+from backend.services import research_agent_tools as tools
+
+
+@pytest.fixture
+def coverage(monkeypatch):
+    from backend.data_manager import market_repository
+
+    monkeypatch.setattr(
+        market_repository,
+        "get_coverage",
+        lambda *args, **kwargs: {"start_date": "2020-01-02T09:31:00", "end_date": "2026-09-11T15:00:00"},
+    )
+
+
+def test_research_window_reserves_last_six_months(coverage):
+    state: dict = {}
+    window = tools.research_window(state, "511380.SSE", "1m")
+    assert window == {
+        "data_start": "2020-01-02",
+        "research_end": "2026-03-11",
+        "holdout_start": "2026-03-12",
+        "holdout_end": "2026-09-11",
+    }
+
+
+def test_backtest_end_date_is_clamped_to_research_period(coverage):
+    start, end, notes = tools.clamp_research_dates({}, "511380.SSE", "1m", "2019-01-01", "2026-08-01")
+    assert (start, end) == ("2020-01-02", "2026-03-11")
+    assert notes
+
+
+def test_experiment_budget_is_enforced():
+    state = {"experiments_used": tools.MAX_EXPERIMENTS - 1}
+    tools.consume_experiment(state)
+    with pytest.raises(tools.ToolError):
+        tools.consume_experiment(state)
+
+
+def test_grid_size_counts_inclusive_steps_and_rejects_bad_ranges():
+    assert tools.grid_size({"a": {"low": 1, "high": 4, "step": 1}, "b": {"low": 0.1, "high": 0.3, "step": 0.1}}) == 12
+    with pytest.raises(tools.ToolError):
+        tools.grid_size({"a": {"low": 5, "high": 1, "step": 1}})
+
+
+def test_holdout_can_only_be_evaluated_once():
+    with pytest.raises(tools.ToolError):
+        tools.tool_evaluate_holdout({"holdout_used": True, "runs": {"r1": {}}}, run_id="r1")
+
+
+def test_summary_uses_unit_position_returns():
+    daily = [
+        {"date": "2025-01-02", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 0.0},
+        {"date": "2025-01-03", "close_price": 11.0, "pre_close": 10.0, "net_pnl": 0.5},
+        {"date": "2026-01-05", "close_price": 10.0, "pre_close": 11.0, "net_pnl": -1.1},
+    ]
+    summary = tools.summarize_backtest({"sharpe": 1.0}, daily, [{"datetime": "2025-01-03T10:00:00"}])
+    assert summary["unit_return_pct"] == pytest.approx(-5.0)
+    assert summary["yearly"]["2025"]["strategy_pct"] == pytest.approx(5.0)
+    assert summary["unit_max_drawdown_pct"] == pytest.approx(-10.0)
+
+
+class FakeProvider:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.seen: list[list[dict]] = []
+
+    def complete_with_tools(self, messages, tools_schema):
+        self.seen.append([dict(message) for message in messages])
+        return self.replies.pop(0)
+
+
+def _call(call_id: str, name: str, arguments: dict) -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def _wait(session_id: str, statuses: set[str]) -> dict:
+    for _ in range(200):
+        payload = agent.get_session(session_id)
+        if payload["status"] in statuses:
+            return payload
+        time.sleep(0.02)
+    raise AssertionError(f"session stuck in {payload['status']}")
+
+
+@pytest.fixture
+def isolated_agent(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent, "AGENT_ROOT", tmp_path)
+    monkeypatch.setattr(agent, "_sessions", {})
+
+
+def test_loop_runs_tools_and_finishes_with_report(monkeypatch, isolated_agent, coverage):
+    provider = FakeProvider([
+        {"content": "先确认数据和测试集。", "tool_calls": [_call("c1", "check_data", {"vt_symbol": "511380.SSE"})], "usage": {"prompt_tokens": 10}},
+        {"content": "", "tool_calls": [_call("c2", "finish", {"report": "# 报告", "verdict": "观察"})], "usage": {}},
+    ])
+    monkeypatch.setattr(agent, "build_provider", lambda: provider)
+
+    created = agent.create_session("研究 511380")
+    payload = _wait(created["session_id"], {"finished", "error"})
+
+    assert payload["status"] == "finished"
+    kinds = [event["type"] for event in payload["events"]]
+    assert kinds[:4] == ["user", "assistant", "tool_call", "tool_result"]
+    assert "report" in kinds
+    tool_message = next(message for message in provider.seen[1] if message["role"] == "tool")
+    assert json.loads(tool_message["content"])["research_end"] == "2026-03-11"
+    assert payload["usage"]["prompt_tokens"] == 10
+
+
+def test_tool_errors_are_returned_to_the_model(monkeypatch, isolated_agent):
+    provider = FakeProvider([
+        {"content": "", "tool_calls": [_call("c1", "no_such_tool", {})], "usage": {}},
+        {"content": "工具不存在，我直接汇报。", "tool_calls": [], "usage": {}},
+    ])
+    monkeypatch.setattr(agent, "build_provider", lambda: provider)
+
+    created = agent.create_session("随便看看")
+    payload = _wait(created["session_id"], {"idle", "error"})
+
+    assert payload["status"] == "idle"
+    assert any(event["type"] == "tool_error" for event in payload["events"])
+    tool_message = next(message for message in provider.seen[1] if message["role"] == "tool")
+    assert "没有这个工具" in json.loads(tool_message["content"])["error"]
+
+
+def test_confirmation_tools_wait_for_user_and_respect_rejection(monkeypatch, isolated_agent):
+    executed: list[str] = []
+    monkeypatch.setitem(tools.HANDLERS, "add_to_pool", lambda state, **kwargs: executed.append("add") or {"pool_item_id": "p1"})
+    provider = FakeProvider([
+        {"content": "", "tool_calls": [_call("c1", "add_to_pool", {"run_id": "r1"})], "usage": {}},
+        {"content": "好的，不加入策略池。", "tool_calls": [], "usage": {}},
+    ])
+    monkeypatch.setattr(agent, "build_provider", lambda: provider)
+
+    created = agent.create_session("加入策略池")
+    waiting = _wait(created["session_id"], {"waiting_confirmation"})
+    assert waiting["pending"]["tool"] == "add_to_pool"
+
+    agent.confirm(created["session_id"], approved=False)
+    payload = _wait(created["session_id"], {"idle", "error"})
+
+    assert payload["status"] == "idle"
+    assert executed == []
+    assert any(event["type"] == "confirm_result" and event["approved"] is False for event in payload["events"])
+
+
+def test_reloaded_session_closes_interrupted_tool_calls(isolated_agent):
+    session = agent.AgentSession("s1", "t", "2026-11-03T00:00:00")
+    session.messages.append({"role": "assistant", "content": "", "tool_calls": [_call("c1", "check_data", {})]})
+    session.status = "running"
+    session.save()
+
+    reloaded = agent.AgentSession.load("s1")
+    assert reloaded.status == "interrupted"
+    reloaded._close_dangling_calls()
+    assert reloaded.messages[-1] == {"role": "tool", "tool_call_id": "c1", "content": '{"error": "平台重启，这一步没有完成"}'}

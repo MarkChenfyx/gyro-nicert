@@ -65,6 +65,27 @@ class ChatCompletionProvider:
         self.config = config
 
     def complete(self, messages: list[dict[str, str]]) -> str:
+        payload = self._post({"messages": messages, "response_format": {"type": "json_object"}})
+        try:
+            return str(payload["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("AI API 返回格式错误：缺少模型回复内容") from exc
+
+    def complete_with_tools(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return the assistant message, which may carry tool_calls instead of content."""
+        payload = self._post({"messages": messages, "tools": tools})
+        try:
+            message = dict(payload["choices"][0]["message"])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("AI API 返回格式错误：缺少模型回复") from exc
+        return {
+            "role": "assistant",
+            "content": message.get("content") or "",
+            "tool_calls": list(message.get("tool_calls") or []),
+            "usage": dict(payload.get("usage") or {}),
+        }
+
+    def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self.config.api_key:
             raise ValueError("AI API 密钥未配置（GYRO_LLM_API_KEY）")
         try:
@@ -76,8 +97,7 @@ class ChatCompletionProvider:
                 },
                 json={
                     "model": self.config.model,
-                    "messages": messages,
-                    "response_format": {"type": "json_object"},
+                    **body,
                     **({"temperature": self.config.temperature} if self.config.temperature is not None else {}),
                 },
                 timeout=self.config.timeout,
@@ -104,10 +124,9 @@ class ChatCompletionProvider:
             raise RuntimeError(f"AI API 返回 {response.status_code}{type_suffix}：{error_message}")
 
         try:
-            payload = response.json()
-            return str(payload["choices"][0]["message"]["content"])
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("AI API 返回格式错误：缺少模型回复内容") from exc
+            return dict(response.json())
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError("AI API 返回格式错误：不是 JSON") from exc
 
 
 def build_provider(options: dict[str, Any] | None = None) -> ChatCompletionProvider:

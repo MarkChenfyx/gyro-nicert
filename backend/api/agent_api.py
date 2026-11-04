@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+from fastapi import APIRouter
+from pydantic import BaseModel, Field
+
+from backend.services import research_agent_service
+
+
+router = APIRouter(prefix="/api/agent", tags=["agent"])
+
+
+class AgentMessageRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class AgentConfirmRequest(BaseModel):
+    approved: bool
+
+
+@router.get("/sessions")
+def list_sessions(limit: int = 30) -> dict:
+    return {"items": research_agent_service.list_sessions(limit)}
+
+
+@router.post("/sessions")
+def create_session(payload: AgentMessageRequest) -> dict:
+    return research_agent_service.create_session(payload.message)
+
+
+@router.get("/sessions/{session_id}")
+def get_session(session_id: str, after: int = -1) -> dict:
+    return research_agent_service.get_session(session_id, after)
+
+
+@router.post("/sessions/{session_id}/messages")
+def send_message(session_id: str, payload: AgentMessageRequest) -> dict:
+    return research_agent_service.send_message(session_id, payload.message)
+
+
+@router.post("/sessions/{session_id}/confirm")
+def confirm(session_id: str, payload: AgentConfirmRequest) -> dict:
+    return research_agent_service.confirm(session_id, payload.approved)
+
+
+@router.post("/sessions/{session_id}/stop")
+def stop(session_id: str) -> dict:
+    return research_agent_service.stop(session_id)

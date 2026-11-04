@@ -1,0 +1,324 @@
+"""Research agent: a tool-calling loop over the platform's research functions.
+
+Each session runs in a background thread. Every step is appended to
+storage/runtime/agent/<session_id>/events.jsonl so the workbench can follow along and
+reopen a session later without re-running anything.
+"""
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from backend.common.time_utils import now_beijing
+from backend.core.paths import RUNTIME_ROOT
+from backend.services import research_agent_tools as tools
+from backend.strategy_generation.providers import build_provider
+
+AGENT_ROOT = RUNTIME_ROOT / "agent"
+MAX_MODEL_CALLS_PER_MESSAGE = 40
+ACTIVE_STATUSES = {"running", "waiting_confirmation"}
+
+SYSTEM_PROMPT = f"""你是 Quanta 量化研究平台里的研究助手，替用户完成 ETF 单品种 CTA 策略研究。你通过工具调用平台功能，平台会同步跳转页面给用户看。
+
+工作方式：
+- 每次调用工具前，先用一两句中文说明这一步要做什么、为什么。
+- 先 check_data 确定研究期和测试集，再生成或编写策略、回测、读细节诊断、优化、做稳健性检验，最后 evaluate_holdout 一次并 finish。
+- 用户只要求某一步（例如“回测一下”）时，只做那一步并汇报，不要擅自跑完整流程。
+- 诊断要基于数据：收益集中在少数几天、某些年份失效、成交过多被成本吃掉、几乎不交易，都要指出来。
+- 结果不好就说不好；证据不支持时可以放弃想法或换思路，不要为了好看反复调参。
+
+研究纪律（平台会强制执行）：
+- 收益口径是单位仓位累计收益：每日盈亏 ÷ 前一日收盘价 × 100，逐日简单累加；不要用账户资金或初始资金解释结果。
+- 最近 {tools.HOLDOUT_MONTHS} 个月是测试集，研究和调参期间不能使用；规则定稿后用 evaluate_holdout 只评估一次，评估后不能再改参数。
+- 本次会话最多 {tools.MAX_EXPERIMENTS} 次回测/优化，网格每次最多 {tools.MAX_GRID_CANDIDATES} 组。参数网格要小而有意义。
+- 策略只做单品种；指标只能用当前 K 线之前的数据，禁止前视。
+- 自己写或修改代码时：继承 CtaTemplate，声明 parameters/variables，开仓数量只用 self.fixed_size（=1），有止损或出场；不访问文件、网络、数据库；1 分钟输入可以用 BarGenerator 合成更长周期。
+- add_to_pool、download_data 需要用户确认；用户拒绝时换个做法或直接汇报。
+
+finish 的报告用中文 Markdown，包含：研究目标、过程（试过什么、为什么放弃或保留）、最终规则和参数、研究期与测试集表现（单位仓位收益、超额、最大回撤、Sharpe）、稳健性结论、风险和结论。
+"""
+
+
+def _now() -> str:
+    return now_beijing().isoformat(timespec="seconds")
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    temporary.replace(path)
+
+
+class AgentSession:
+    def __init__(self, session_id: str, title: str, created_at: str):
+        self.session_id = session_id
+        self.title = title
+        self.created_at = created_at
+        self.updated_at = created_at
+        self.status = "idle"
+        self.messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self.state: dict[str, Any] = {}
+        self.events: list[dict[str, Any]] = []
+        self.pending: dict[str, Any] | None = None
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "model_calls": 0}
+        self._lock = threading.Lock()
+        self._decision = threading.Event()
+        self._approved = False
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    @property
+    def directory(self) -> Path:
+        return AGENT_ROOT / self.session_id
+
+    # -- persistence -------------------------------------------------------
+    def meta(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "title": self.title,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "status": self.status,
+            "pending": self.pending,
+            "usage": self.usage,
+            "experiments_used": int(self.state.get("experiments_used") or 0),
+            "experiments_limit": tools.MAX_EXPERIMENTS,
+            "holdout_used": bool(self.state.get("holdout_used")),
+        }
+
+    def save(self) -> None:
+        self.updated_at = _now()
+        _write_json(self.directory / "session.json", {**self.meta(), "state": self.state})
+        _write_json(self.directory / "messages.json", self.messages)
+
+    def emit(self, kind: str, **payload: Any) -> dict[str, Any]:
+        with self._lock:
+            event = {"seq": len(self.events), "at": _now(), "type": kind, **payload}
+            self.events.append(event)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            with (self.directory / "events.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+        return event
+
+    @classmethod
+    def load(cls, session_id: str) -> "AgentSession":
+        directory = AGENT_ROOT / session_id
+        meta = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+        session = cls(session_id, str(meta.get("title") or ""), str(meta.get("created_at") or ""))
+        session.updated_at = str(meta.get("updated_at") or session.created_at)
+        session.state = dict(meta.get("state") or {})
+        session.usage = dict(meta.get("usage") or session.usage)
+        session.messages = json.loads((directory / "messages.json").read_text(encoding="utf-8"))
+        events_path = directory / "events.jsonl"
+        if events_path.exists():
+            session.events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        status = str(meta.get("status") or "idle")
+        # A session that was mid-run when the platform stopped cannot resume its thread.
+        session.status = "interrupted" if status in ACTIVE_STATUSES else status
+        return session
+
+    # -- control -----------------------------------------------------------
+    def start(self, user_message: str) -> None:
+        if self.status in ACTIVE_STATUSES:
+            raise ValueError("研究助手正在运行，请等待完成或先停止")
+        if self.state.get("finished"):
+            self.state["finished"] = False
+        self._close_dangling_calls()
+        self.messages.append({"role": "user", "content": user_message})
+        self.emit("user", content=user_message)
+        self._stop = False
+        self.status = "running"
+        self.save()
+        self._thread = threading.Thread(target=self._run, name=f"agent-{self.session_id}", daemon=True)
+        self._thread.start()
+
+    def _close_dangling_calls(self) -> None:
+        """The chat API rejects tool calls without results, which an interrupted run can leave behind."""
+        answered = {str(message.get("tool_call_id")) for message in self.messages if message.get("role") == "tool"}
+        for message in list(self.messages):
+            for call in message.get("tool_calls") or []:
+                if str(call.get("id")) not in answered:
+                    self.messages.append({"role": "tool", "tool_call_id": str(call.get("id")), "content": '{"error": "平台重启，这一步没有完成"}'})
+
+    def decide(self, approved: bool) -> None:
+        if self.status != "waiting_confirmation" or self.pending is None:
+            raise ValueError("当前没有等待确认的操作")
+        self._approved = bool(approved)
+        self._decision.set()
+
+    def stop(self) -> None:
+        self._stop = True
+        if self.status == "waiting_confirmation":
+            self._approved = False
+            self._decision.set()
+
+    # -- loop --------------------------------------------------------------
+    def _run(self) -> None:
+        try:
+            provider = build_provider()
+            for _ in range(MAX_MODEL_CALLS_PER_MESSAGE):
+                if self._stop:
+                    self._finish("stopped", "已按用户要求停止")
+                    return
+                reply = provider.complete_with_tools(self.messages, tools.TOOL_SCHEMAS)
+                usage = reply.pop("usage", {})
+                self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                self.usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                self.usage["model_calls"] += 1
+                calls = reply.get("tool_calls") or []
+                self.messages.append({"role": "assistant", "content": reply.get("content") or "", **({"tool_calls": calls} if calls else {})})
+                if reply.get("content"):
+                    self.emit("assistant", content=reply["content"])
+                self.save()
+                if not calls:
+                    self._finish("idle")
+                    return
+                for call in calls:
+                    self._handle_call(call)
+                    if self.state.get("finished"):
+                        self._finish("finished")
+                        return
+            self.emit("assistant", content=f"本轮已调用模型 {MAX_MODEL_CALLS_PER_MESSAGE} 次，先停在这里。需要继续请再发一条消息。")
+            self._finish("idle")
+        except Exception as exc:
+            self.emit("error", message=str(exc))
+            self._finish("error")
+
+    def _handle_call(self, call: dict[str, Any]) -> None:
+        function = dict(call.get("function") or {})
+        name = str(function.get("name") or "")
+        call_id = str(call.get("id") or "")
+        try:
+            arguments = json.loads(function.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            arguments = {}
+        self.emit("tool_call", call_id=call_id, tool=name, arguments=_display_arguments(arguments))
+
+        result: dict[str, Any]
+        if self._stop:
+            result = {"error": "用户已停止研究"}
+        elif name in tools.CONFIRM_TOOLS and not self._confirm(call_id, name, arguments):
+            result = {"rejected": True, "message": "用户拒绝了这个操作"}
+        else:
+            try:
+                result = tools.execute_tool(name, arguments, self.state)
+                self.emit("tool_result", call_id=call_id, tool=name, result=result, ui=tools.ui_hint(name, result))
+                if name == "finish":
+                    self.emit("report", verdict=result.get("verdict"), report=result.get("report"))
+            except tools.ToolError as exc:
+                result = {"error": str(exc)}
+                self.emit("tool_error", call_id=call_id, tool=name, message=str(exc))
+            except Exception as exc:
+                result = {"error": f"{type(exc).__name__}: {exc}"}
+                self.emit("tool_error", call_id=call_id, tool=name, message=result["error"])
+        self.messages.append({"role": "tool", "tool_call_id": call_id, "content": tools.compact_json(result)})
+        self.save()
+
+    def _confirm(self, call_id: str, name: str, arguments: dict[str, Any]) -> bool:
+        self.pending = {"call_id": call_id, "tool": name, "arguments": arguments}
+        self._decision.clear()
+        self.status = "waiting_confirmation"
+        self.emit("confirm_request", call_id=call_id, tool=name, arguments=arguments)
+        self.save()
+        self._decision.wait()
+        approved = self._approved and not self._stop
+        self.pending = None
+        self.status = "running"
+        self.emit("confirm_result", call_id=call_id, tool=name, approved=approved)
+        self.save()
+        return approved
+
+    def _finish(self, status: str, message: str | None = None) -> None:
+        self.status = status
+        self.emit("status", status=status, **({"message": message} if message else {}))
+        self.save()
+
+
+def _display_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Keep the event log readable: long code goes to a line count, the full text stays in messages."""
+    shown = dict(arguments)
+    code = shown.get("strategy_code")
+    if isinstance(code, str):
+        shown["strategy_code"] = f"<{len(code.splitlines())} 行代码>"
+    return shown
+
+
+_sessions: dict[str, AgentSession] = {}
+_registry_lock = threading.Lock()
+
+
+def _get(session_id: str) -> AgentSession:
+    with _registry_lock:
+        session = _sessions.get(session_id)
+        if session is None:
+            if not (AGENT_ROOT / session_id / "session.json").is_file():
+                raise FileNotFoundError(f"研究会话不存在：{session_id}")
+            session = AgentSession.load(session_id)
+            _sessions[session_id] = session
+        return session
+
+
+def create_session(message: str) -> dict[str, Any]:
+    text = str(message or "").strip()
+    if not text:
+        raise ValueError("请输入研究需求")
+    created_at = _now()
+    session_id = f"agent_{now_beijing().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
+    session = AgentSession(session_id, text[:40], created_at)
+    with _registry_lock:
+        _sessions[session_id] = session
+    session.start(text)
+    return session.meta()
+
+
+def send_message(session_id: str, message: str) -> dict[str, Any]:
+    text = str(message or "").strip()
+    if not text:
+        raise ValueError("请输入内容")
+    session = _get(session_id)
+    session.start(text)
+    return session.meta()
+
+
+def get_session(session_id: str, after: int = -1) -> dict[str, Any]:
+    session = _get(session_id)
+    return {**session.meta(), "events": [event for event in session.events if int(event["seq"]) > after]}
+
+
+def confirm(session_id: str, approved: bool) -> dict[str, Any]:
+    session = _get(session_id)
+    session.decide(approved)
+    return session.meta()
+
+
+def stop(session_id: str) -> dict[str, Any]:
+    session = _get(session_id)
+    session.stop()
+    return session.meta()
+
+
+def list_sessions(limit: int = 30) -> list[dict[str, Any]]:
+    if not AGENT_ROOT.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in AGENT_ROOT.glob("*/session.json"):
+        session_id = path.parent.name
+        with _registry_lock:
+            live = _sessions.get(session_id)
+        if live is not None:
+            items.append(live.meta())
+            continue
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        meta.pop("state", None)
+        if meta.get("status") in ACTIVE_STATUSES:
+            meta["status"] = "interrupted"
+        items.append(meta)
+    items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    return items[: max(1, int(limit))]

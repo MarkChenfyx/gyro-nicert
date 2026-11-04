@@ -26,10 +26,8 @@ CONFIRM_TOOLS = {"download_data", "add_to_pool", "propose_plan"}
 # Read-only tools allowed in plan mode before the user approves a plan.
 PLANNING_TOOLS = {"list_symbols", "check_data", "propose_plan"}
 # Once the holdout is evaluated the rules are frozen: nothing may produce a new version.
-LOCKED_AFTER_HOLDOUT = {
-    "generate_strategy", "backtest_strategy", "run_optimization", "add_to_pool",
-    "run_parameter_heatmap", "run_walk_forward", "download_data",
-}
+# Pooling the evaluated version and robustness checks (still capped at research_end) stay allowed.
+LOCKED_AFTER_HOLDOUT = {"generate_strategy", "backtest_strategy", "run_optimization", "download_data"}
 MIN_HOLDOUT_TRADES = 10
 
 
@@ -66,9 +64,9 @@ def split_vt_symbol(vt_symbol: str) -> tuple[str, str]:
 def research_window(state: dict[str, Any], vt_symbol: str, interval: str, holdout_months: int | None = None) -> dict[str, str]:
     """Fix the research/holdout split for a symbol once per session from local coverage.
 
-    The holdout is the most recent stretch of data. It is never backtested on its own: when the
-    finalized strategy enters the pool, the platform reruns it continuously to today, and
-    evaluate_holdout scores the part of that curve after research_end.
+    The holdout is the most recent stretch of data. It is never backtested on its own: once the
+    rules are final, evaluate_holdout runs one continuous backtest through research and holdout
+    and scores the part after research_end.
     """
     key = f"{vt_symbol}|{interval}"
     windows = state.setdefault("windows", {})
@@ -283,7 +281,7 @@ def run_isolated(name: str, kwargs: dict[str, Any], timeout: float) -> Any:
 # Implementations that execute strategy code (run inside the child process)
 # ---------------------------------------------------------------------------
 
-def _iso_backtest(strategy_name: str, strategy_code: str, parameters: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def _iso_backtest(strategy_name: str, strategy_code: str, parameters: dict[str, Any], config: dict[str, Any], return_rows: bool = False) -> dict[str, Any]:
     from backend.services import research_workflow_service
 
     created = research_workflow_service.create_baseline_run_from_manual_code(
@@ -299,11 +297,14 @@ def _iso_backtest(strategy_name: str, strategy_code: str, parameters: dict[str, 
     from backend.services import optimization_service
 
     space = optimization_service.get_search_space(str(run["run_id"]))
+    daily_results = list(backtest.get("daily_results") or [])
+    trades = list(backtest.get("trades") or [])
     return {
         "run_id": run["run_id"],
         "strategy_name": strategy_name,
         "parameters": space.get("base_parameters") or {},
-        "summary": summarize_backtest(dict(backtest.get("metrics") or {}), list(backtest.get("daily_results") or []), list(backtest.get("trades") or [])),
+        "summary": summarize_backtest(dict(backtest.get("metrics") or {}), daily_results, trades),
+        **({"daily_results": daily_results, "trades": trades} if return_rows else {}),
     }
 
 
@@ -389,26 +390,8 @@ def _iso_walk_forward(pool_item_id: str, selected_parameters: list[str], paramet
     }
 
 
-def _iso_pool_rerun(pool_item_id: str) -> dict[str, Any]:
-    """Rerun the pool snapshot from the first local bar to today in one continuous backtest."""
-    from backend.services import pool_service
-
-    rerun = pool_service.rerun_pool_items_to_latest([pool_item_id], start_mode="auto_earliest")
-    if not rerun.get("items"):
-        problems = "; ".join(str(item.get("message")) for item in rerun.get("diagnostics") or [])
-        raise ToolError(f"策略池快照重跑失败：{problems or '未知原因'}")
-    detail = pool_service.get_pool_item_detail(pool_item_id)
-    return {
-        "daily_results": list(dict(detail.get("daily_results") or {}).get("data") or []),
-        "trades": list(dict(detail.get("trades") or {}).get("data") or []),
-        "rerun_start": rerun.get("items", [{}])[0].get("rerun_start") or "",
-        "rerun_end": rerun.get("rerun_end") or "",
-    }
-
-
 ISOLATED: dict[str, Callable[..., Any]] = {
     "backtest": _iso_backtest,
-    "pool_rerun": _iso_pool_rerun,
     "optimize": _iso_optimize,
     "heatmap": _iso_heatmap,
     "walk_forward": _iso_walk_forward,
@@ -456,8 +439,8 @@ def tool_check_data(state: dict[str, Any], vt_symbol: str, interval: str = "1m",
         **window,
         "rule": (
             f"研究、调参只能用 {window['data_start']}～{window['research_end']}；"
-            f"{window['holdout_start']}～{window['holdout_end']} 是测试集。定稿后 add_to_pool，"
-            "平台会把策略从数据起点连续重跑到今天，再用 evaluate_holdout 评估一次测试集"
+            f"{window['holdout_start']}～{window['holdout_end']} 是测试集。规则定稿后用 evaluate_holdout "
+            "跑一次包含测试集的连续回测，评估后锁定"
         ),
         "warmup_note": "指标要预热的根数会占用研究期开头；长周期指标（如几年均线）需要更早的数据，必要时把下载起点前移，日线级策略可直接用 1d 行情",
     }
@@ -552,6 +535,9 @@ def tool_add_to_pool(state: dict[str, Any], run_id: str, variant: str = "baselin
 
     if run_id not in state.get("runs", {}):
         raise ToolError("只能把本次会话创建的 run 加入策略池")
+    evaluated = state.get("evaluated") or {}
+    if state.get("holdout_used") and run_id != evaluated.get("run_id"):
+        raise ToolError(f"测试集已评估，只能把评估过的全区间版本入池：run_id={evaluated.get('run_id')}，variant=baseline")
     run_info = state["runs"][run_id]
     item = pool_service.add_variant_to_pool(
         run_id,
@@ -604,31 +590,54 @@ def split_at(rows: list[dict[str, Any]], boundary: str, key: str) -> tuple[list[
     return before, after
 
 
-def tool_evaluate_holdout(state: dict[str, Any], pool_item_id: str, **_: Any) -> dict[str, Any]:
+def tool_evaluate_holdout(state: dict[str, Any], run_id: str, variant: str = "baseline", **_: Any) -> dict[str, Any]:
     if state.get("holdout_used"):
         raise ToolError("测试集已经评估过一次，不能再次评估；请直接写报告")
-    pool_info = state.get("pool_items", {}).get(pool_item_id)
-    if not pool_info:
-        raise ToolError("先用 add_to_pool 把定稿版本加入策略池（入池即定稿），再评估它的测试集")
-    run_info = state.get("runs", {}).get(pool_info["run_id"]) or {}
+    run_info = state.get("runs", {}).get(run_id)
+    if not run_info:
+        raise ToolError("只能评估本次会话创建的 run")
+    detail, config = _run_paths(run_id)
+    if variant == "baseline":
+        from backend.services import optimization_service
+
+        parameters = optimization_service.get_search_space(run_id).get("base_parameters") or {}
+    else:
+        result = dict(detail.get("variant_results", {}).get(variant) or {})
+        parameters = dict(result.get("recommended", {}).get("parameters") or {})
+        if not parameters:
+            raise ToolError(f"找不到 {variant} 的最终参数")
     window = research_window(state, run_info["vt_symbol"], run_info["interval"])
     state["holdout_used"] = True
-    rerun = run_isolated("pool_rerun", {"pool_item_id": pool_item_id}, LONG_TIMEOUT_SECONDS)
+    full = run_isolated("backtest", {
+        "strategy_name": f"{run_info['strategy_name']}_全区间",
+        "strategy_code": str(detail.get("strategy_code") or ""),
+        "parameters": parameters,
+        "config": {
+            "vt_symbol": run_info["vt_symbol"], "interval": run_info["interval"],
+            "start_date": config.get("start_date") or window["data_start"], "end_date": window["holdout_end"],
+            "rate": config.get("rate", 0.000045), "slippage": config.get("slippage", 0.001),
+        },
+        "return_rows": True,
+    }, LONG_TIMEOUT_SECONDS)
+    state.setdefault("runs", {})[full["run_id"]] = {**run_info, "strategy_name": full["strategy_name"]}
+    state["evaluated"] = {"run_id": full["run_id"], "source_run_id": run_id, "variant": variant}
     boundary = window["holdout_start"]
-    research_days, holdout_days = split_at(rerun["daily_results"], boundary, "date")
-    research_trades, holdout_trades = split_at(rerun["trades"], boundary, "datetime")
-    holdout = summarize_backtest({}, holdout_days, holdout_trades)
-    notes = ["研究期和测试集来自同一次从数据起点到今天的连续回测，测试集开头沿用研究期末的指标和持仓"]
+    research_days, holdout_days = split_at(full["daily_results"], boundary, "date")
+    research_trades, holdout_trades = split_at(full["trades"], boundary, "datetime")
+    notes = ["研究期和测试集来自同一次连续回测，测试集开头沿用研究期末的指标和持仓"]
     if len(holdout_trades) < MIN_HOLDOUT_TRADES:
         notes.append(f"测试集只有 {len(holdout_trades)} 笔成交，样本太少，测试集结论不可靠，报告里必须写明")
     return {
-        "pool_item_id": pool_item_id,
+        "run_id": full["run_id"],
+        "source_run_id": run_id,
+        "variant": variant,
+        "parameters": parameters,
         "holdout_start": boundary,
         "holdout_months": window.get("holdout_months", HOLDOUT_MONTHS),
         "research": summarize_backtest({}, research_days, research_trades),
-        "holdout": holdout,
+        "holdout": summarize_backtest({}, holdout_days, holdout_trades),
         "notes": notes,
-        "locked": "测试集已评估，规则锁定：本次研究不能再回测、优化或入池新版本，请写报告",
+        "locked": "规则已锁定，不能再回测或优化。结论为推荐或观察时可以用 add_to_pool 把这个全区间版本入池（之后仍可做只用研究期的热力图和滚动优化），然后 finish",
     }
 
 
@@ -664,9 +673,9 @@ HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
 
 def ui_hint(name: str, result: dict[str, Any]) -> dict[str, Any] | None:
     """Where the workbench should navigate to show what the tool just did."""
-    if name in {"backtest_strategy", "run_optimization"} and result.get("run_id"):
+    if name in {"backtest_strategy", "run_optimization", "evaluate_holdout"} and result.get("run_id"):
         return {"page": "optimize", "run_id": result["run_id"]}
-    if name in {"add_to_pool", "evaluate_holdout"} and result.get("pool_item_id"):
+    if name == "add_to_pool" and result.get("pool_item_id"):
         return {"page": "pool", "pool_item_id": result["pool_item_id"]}
     if name in {"run_parameter_heatmap", "run_walk_forward"} and result.get("pool_item_id"):
         return {"page": "research", "pool_item_id": result["pool_item_id"]}
@@ -680,7 +689,7 @@ def execute_tool(name: str, arguments: dict[str, Any], state: dict[str, Any]) ->
     if state.get("plan_mode") and not state.get("plan_approved") and name not in PLANNING_TOOLS:
         raise ToolError("规划模式：研究计划确认前只能查看数据（list_symbols / check_data），请先和用户确认需求，再用 propose_plan 提交计划")
     if state.get("holdout_used") and name in LOCKED_AFTER_HOLDOUT:
-        raise ToolError("测试集已经评估，规则已锁定：本次研究不能再回测、优化或入池新版本。请如实写报告；要试新想法请让用户开始新的研究")
+        raise ToolError("测试集已经评估，规则已锁定：本次研究不能再回测或优化。请如实写报告；要试新想法请让用户开始新的研究")
     return handler(state, **arguments)
 
 
@@ -732,7 +741,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     _schema("run_optimization", f"对 run 做网格参数优化（最多 {MAX_GRID_CANDIDATES} 组），返回最优参数、前 5 名和正分比例。消耗 1 次回测预算。",
             {"run_id": _STR, "parameter_ranges": _RANGES, "objective": {"type": "string", "enum": ["sharpe", "excess_return"]}},
             ["run_id", "parameter_ranges"]),
-    _schema("add_to_pool", "规则定稿后把 run 的某个版本加入策略池（需要用户确认）。入池即定稿：之后可以做热力图和滚动优化，最后用 evaluate_holdout 评估测试集。",
+    _schema("add_to_pool", "把 run 的某个版本加入策略池（需要用户确认）。测试集评估后只能入池评估过的全区间版本；入池后可以做热力图和滚动优化。结论为放弃的策略不要入池。",
             {"run_id": _STR, "variant": _STR, "note": _STR}, ["run_id"]),
     _schema("run_parameter_heatmap", "对策略池快照做双参数稳定性热力图（最多 100 组）。消耗 1 次回测预算。",
             {"pool_item_id": _STR, "x_parameter": _STR, "y_parameter": _STR, "parameter_ranges": _RANGES,
@@ -741,8 +750,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     _schema("run_walk_forward", "对策略池快照做滚动优化样本外检验（每窗口最多 100 组，测试窗 6 个月）。消耗 1 次回测预算。",
             {"pool_item_id": _STR, "parameter_ranges": _RANGES, "training_months": {"type": "integer"}},
             ["pool_item_id", "parameter_ranges"]),
-    _schema("evaluate_holdout", "评估入池快照的测试集：平台把策略从数据起点连续重跑到今天，分别给出研究期和测试集的表现。每次研究只能调用一次，之后规则锁定。",
-            {"pool_item_id": _STR}, ["pool_item_id"]),
+    _schema("evaluate_holdout", "规则定稿后，用 run 某个版本的最终参数跑一次包含测试集的连续回测，分别给出研究期和测试集的表现。每次研究只能调用一次，之后规则锁定。",
+            {"run_id": _STR, "variant": {**_STR, "description": "baseline 或优化后的 variant，默认 baseline"}}, ["run_id"]),
     _schema("propose_plan", "规划模式下提交研究计划，由用户确认后才能执行回测等操作。需求还不清楚时先用文字提问，不要急着提交。",
             {"goal": {**_STR, "description": "一句话研究目标"},
              "vt_symbol": _STR, "interval": _STR,

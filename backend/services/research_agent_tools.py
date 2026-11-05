@@ -866,7 +866,7 @@ def _portfolio_summary(detail: dict[str, Any]) -> dict[str, Any]:
         "name": portfolio.get("name"),
         "period": f"{rows[0].get('date')}～{rows[-1].get('date')}" if rows else "",
         "metrics": {key: metrics.get(key) for key in ("total_return", "annual_return", "max_drawdown", "sharpe", "calmar", "trade_count", "average_cash_weight") if key in metrics},
-        "components": [{key: component.get(key) for key in keep_component} for component in snapshot.get("components") or []],
+        "components": [{key: component[key] for key in keep_component if key in component} for component in snapshot.get("components") or []],
         "recent_monthly_return_pct": {month: round(value, 3) for month, value in sorted(monthly.items())[-12:]},
         "stale_sources": detail.get("stale_pool_item_ids") or [],
     }

@@ -20,6 +20,14 @@ const ACTIVE = new Set(["running", "waiting_confirmation"]);
 const HEAVY_TOOLS = new Set(["cost_stress", "backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
 const POLL_MS = 1500;
 const PLAN_MODE_STORAGE_KEY = "quanta.agent_plan_mode";
+const WIDTH_STORAGE_KEY = "quanta.agent_panel_width";
+const DEFAULT_WIDTH = 440;
+const MIN_WIDTH = 360;
+
+function clampWidth(value: number) {
+  const max = Math.max(MIN_WIDTH, Math.min(1100, window.innerWidth - 120));
+  return Math.round(Math.min(max, Math.max(MIN_WIDTH, value)));
+}
 
 const TOOL_LABELS: Record<string, string> = {
   list_symbols: "查看本地行情",
@@ -423,6 +431,37 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   // When the user last sent something; the new turn's timer starts here, not at the previous turn's last event.
   const [sentAt, setSentAt] = useState("");
   const [autoNavigate, setAutoNavigate] = useState(true);
+  const [width, setWidth] = useState(() => {
+    try {
+      return clampWidth(Number(window.localStorage.getItem(WIDTH_STORAGE_KEY)) || DEFAULT_WIDTH);
+    } catch {
+      return DEFAULT_WIDTH;
+    }
+  });
+  const [resizing, setResizing] = useState(false);
+
+  // Drag the left edge to resize; the panel is anchored 12px from the right edge.
+  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setResizing(true);
+    const move = (moveEvent: PointerEvent) => setWidth(clampWidth(window.innerWidth - moveEvent.clientX - 12));
+    const stop = () => {
+      setResizing(false);
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop);
+  };
+
+  useEffect(() => {
+    if (resizing) return;
+    try {
+      window.localStorage.setItem(WIDTH_STORAGE_KEY, String(width));
+    } catch {
+      // Remembering the width is a convenience only.
+    }
+  }, [resizing, width]);
   const [planMode, setPlanMode] = useState(() => {
     try {
       return window.localStorage.getItem(PLAN_MODE_STORAGE_KEY) === "1";
@@ -635,7 +674,12 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   const tokens = session ? session.usage.prompt_tokens + session.usage.completion_tokens : 0;
 
   return (
-    <aside className={`agent-panel${open ? " is-open" : ""}`} aria-hidden={!open}>
+    <aside
+      className={`agent-panel${open ? " is-open" : ""}${resizing ? " is-resizing" : ""}`}
+      aria-hidden={!open}
+      style={{ width }}
+    >
+      <div className="agent-resize" onPointerDown={startResize} onDoubleClick={() => setWidth(clampWidth(DEFAULT_WIDTH))} title="拖动调整宽度，双击恢复默认" />
       <header className="agent-panel-head">
         <div className="agent-panel-title">
           <strong>研究助手</strong>

@@ -12,12 +12,12 @@ import {
   uploadAgentDocument
 } from "../api";
 
-export type AgentUiHint = { page: "optimize" | "pool" | "research"; run_id?: string; pool_item_id?: string };
+export type AgentUiHint = { page: "optimize" | "pool" | "research" | "portfolio"; run_id?: string; pool_item_id?: string; portfolio_id?: string };
 export type AgentActivity = { label: string; detail?: string; heavy?: boolean } | null;
 
 const ACTIVE = new Set(["running", "waiting_confirmation"]);
 // Tools that start a platform task with its own progress, shown in the workspace activity bar.
-const HEAVY_TOOLS = new Set(["cost_stress", "backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
+const HEAVY_TOOLS = new Set(["analyze_pool_item", "cost_stress", "backtest_strategy", "run_optimization", "run_parameter_heatmap", "run_walk_forward", "evaluate_holdout", "add_to_pool"]);
 const POLL_MS = 1500;
 const PLAN_MODE_STORAGE_KEY = "quanta.agent_plan_mode";
 const WIDTH_STORAGE_KEY = "quanta.agent_panel_width";
@@ -43,6 +43,11 @@ const TOOL_LABELS: Record<string, string> = {
   run_walk_forward: "滚动优化检验",
   evaluate_holdout: "测试集评估",
   cost_stress: "成本压力测试",
+  list_pool_items: "查看策略池",
+  analyze_pool_item: "分析入池策略",
+  list_portfolios: "查看组合",
+  create_portfolio: "创建组合",
+  analyze_portfolio: "分析组合",
   propose_plan: "研究计划",
   list_documents: "查看文档列表",
   read_document: "阅读文档",
@@ -174,6 +179,27 @@ function resultChips(tool: string, result: any): Chip[] {
       ];
     case "get_parameters":
       return [{ label: "可优化参数", value: (result.parameters || []).map((item: any) => `${item.name}=${item.current}`).join("  ") || "—" }];
+    case "list_pool_items":
+      return [{ label: "策略数", value: String(result.count ?? (result.items || []).length) }];
+    case "analyze_pool_item":
+      return [
+        { label: "研究截止", value: String(result.research_end || "—") },
+        { label: "样本内", value: `${pct(result.in_sample?.unit_return_pct)} · Sharpe ${num(result.in_sample?.sharpe)}`, tone: tone(result.in_sample?.sharpe) },
+        { label: "样本外", value: result.out_of_sample?.period ? `${pct(result.out_of_sample?.unit_return_pct)} · Sharpe ${num(result.out_of_sample?.sharpe)}` : "暂无", tone: tone(result.out_of_sample?.unit_return_pct) },
+        { label: "样本外区间", value: String(result.out_of_sample?.period || "—") },
+        { label: "样本外成交", value: String(result.out_of_sample?.trade_count ?? "—") }
+      ];
+    case "list_portfolios":
+      return [{ label: "组合数", value: String(result.count ?? (result.items || []).length) }];
+    case "create_portfolio":
+    case "analyze_portfolio":
+      return [
+        { label: "组合", value: String(result.name || result.portfolio_id) },
+        { label: "成分", value: String((result.components || []).length) },
+        { label: "收益", value: pct(result.metrics?.total_return), tone: tone(result.metrics?.total_return) },
+        { label: "最大回撤", value: pct(result.metrics?.max_drawdown) },
+        { label: "Sharpe", value: num(result.metrics?.sharpe), tone: tone(result.metrics?.sharpe) }
+      ];
     case "cost_stress":
       return [
         { label: `成本×${result.multiplier}`, value: `收益 ${pct(result.original?.unit_return_pct)} → ${pct(result.stressed?.unit_return_pct)}`, tone: tone(result.stressed?.unit_return_pct) },
@@ -214,7 +240,7 @@ function hintFromCall(tool: string, args: Record<string, any>): AgentUiHint | nu
   if (["run_optimization", "get_backtest_details", "get_parameters"].includes(tool) && args.run_id) {
     return { page: "optimize", run_id: String(args.run_id) };
   }
-  if (["run_parameter_heatmap", "run_walk_forward"].includes(tool) && args.pool_item_id) {
+  if (["run_parameter_heatmap", "run_walk_forward", "analyze_pool_item"].includes(tool) && args.pool_item_id) {
     return { page: "research", pool_item_id: String(args.pool_item_id) };
   }
   return null;

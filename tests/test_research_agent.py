@@ -215,9 +215,50 @@ def test_pool_research_end_date_cap_only_shortens_window():
     assert _cap_end_date({"end_date": "2026-11-04"}, None)["end_date"] == "2026-11-04"
 
 
-def test_robustness_tools_require_session_pool_item():
+def test_robustness_tools_use_any_snapshots_research_end(monkeypatch):
+    from backend.services import pool_service
+
+    monkeypatch.setattr(pool_service, "get_pool_item_detail", lambda pool_item_id: {
+        "config": {"research_end": "2026-09-11"}, "pool_item": {"created_at": "2026-09-13T19:00:00+08:00"},
+    })
+    assert tools._pool_research_end({}, "old_item") == "2026-09-11"
+    monkeypatch.setattr(pool_service, "get_pool_item_detail", lambda pool_item_id: {
+        "config": {}, "pool_item": {"created_at": "2026-09-13T19:00:00+08:00"},
+    })
+    assert tools._pool_research_end({}, "older_item") == "2026-09-13"
+
+
+def test_analyze_pool_item_splits_the_record_at_the_research_end(monkeypatch):
+    from backend.services import pool_service
+
+    daily = [
+        {"date": "2026-09-10", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 0.2},
+        {"date": "2026-09-11", "close_price": 10.0, "pre_close": 10.0, "net_pnl": 0.1},
+        {"date": "2026-09-14", "close_price": 10.0, "pre_close": 10.0, "net_pnl": -0.4},
+    ]
+    calls = []
+    monkeypatch.setattr(tools, "run_isolated", lambda name, kwargs, timeout: calls.append(name) or {"rerun_end": "2026-11-05"})
+    monkeypatch.setattr(pool_service, "get_pool_item_detail", lambda pool_item_id: {
+        "config": {"research_end": "2026-09-11"},
+        "pool_item": {"pool_item_id": pool_item_id, "strategy_name": "s", "vt_symbol": "511380.SSE"},
+        "daily_results": {"data": daily},
+        "trades": {"data": [{"datetime": "2026-09-10T10:00:00"}, {"datetime": "2026-09-14T10:00:00"}]},
+    })
+
+    result = tools.execute_tool("analyze_pool_item", {"pool_item_id": "p1"}, {})
+
+    assert calls == ["pool_rerun"]
+    assert result["in_sample"]["unit_return_pct"] == pytest.approx(3.0)
+    assert result["out_of_sample"]["unit_return_pct"] == pytest.approx(-4.0)
+    assert result["out_of_sample"]["trade_count"] == 1
+    assert result["out_of_sample_monthly"] == {"2026-09": pytest.approx(-4.0)}
+    assert tools.ui_hint("analyze_pool_item", result) == {"page": "research", "pool_item_id": "p1"}
+
+
+def test_portfolio_creation_needs_two_components_and_confirmation():
+    assert "create_portfolio" in tools.CONFIRM_TOOLS
     with pytest.raises(tools.ToolError):
-        tools.tool_run_walk_forward({}, pool_item_id="p_other", parameter_ranges={"a": {"low": 1, "high": 2, "step": 1}})
+        tools.tool_create_portfolio({}, name="x", components=[{"pool_item_id": "p1"}])
 
 
 def test_plan_mode_blocks_research_tools_until_plan_is_approved(coverage):
@@ -352,3 +393,24 @@ def test_plan_is_not_confirmed_again_after_plan_mode_is_turned_off(monkeypatch, 
     assert payload["status"] == "idle"
     assert not any(event["type"] == "confirm_request" for event in payload["events"])
     assert any(message["role"] == "system" and "规划模式已关闭" in message["content"] for message in provider.seen[1])
+
+
+def test_portfolio_summary_reads_snapshot_rows_and_contributions():
+    detail = {
+        "portfolio": {"portfolio_id": "pf1", "name": "等权"},
+        "snapshot": {
+            "metrics": {"total_return": 5.0, "sharpe": 1.2, "max_drawdown": -2.0},
+            "components": [{"pool_item_id": "p1", "weight": 1.0, "weighted_contribution": 3.0, "extra": "x"}],
+            "daily_results": [
+                {"date": "2026-09-30", "daily_return": "0.5"},
+                {"date": "2026-10-08", "daily_return": "-0.2"},
+                {"date": "2026-10-09", "daily_return": "0.1"},
+            ],
+        },
+        "stale_pool_item_ids": [],
+    }
+    summary = tools._portfolio_summary(detail)
+    assert summary["period"] == "2026-09-30～2026-10-09"
+    assert summary["recent_monthly_return_pct"] == {"2026-09": 0.5, "2026-10": pytest.approx(-0.1)}
+    assert summary["components"] == [{"pool_item_id": "p1", "weight": 1.0, "weighted_contribution": 3.0}]
+

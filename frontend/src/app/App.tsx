@@ -249,7 +249,11 @@ export default function App() {
     if (hint.page === "optimize" && hint.run_id) navigateToOptimizationRun(hint.run_id);
     else if (hint.page === "pool" && hint.pool_item_id) navigateToPool(hint.pool_item_id, "");
     else if (hint.page === "research" && hint.pool_item_id) navigateToResearch(hint.pool_item_id);
-  }, [navigateToOptimizationRun, navigateToPool, navigateToResearch]);
+    else if (hint.page === "portfolio") {
+      refreshPool().catch(() => undefined);
+      openPage("portfolio");
+    }
+  }, [navigateToOptimizationRun, navigateToPool, navigateToResearch, openPage, refreshPool]);
 
   const handleAgentPoolChanged = useCallback(() => {
     refreshPool().catch(() => undefined);

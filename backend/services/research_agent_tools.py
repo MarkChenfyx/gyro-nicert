@@ -22,9 +22,9 @@ LONG_TIMEOUT_SECONDS = 3600
 GENERATION_TIMEOUT_SECONDS = 150
 
 # Tools whose effects persist in shared platform data or cost a lot; the user approves each call.
-CONFIRM_TOOLS = {"download_data", "add_to_pool", "propose_plan"}
+CONFIRM_TOOLS = {"download_data", "add_to_pool", "propose_plan", "create_portfolio"}
 # Read-only tools allowed in plan mode before the user approves a plan.
-PLANNING_TOOLS = {"list_symbols", "check_data", "propose_plan", "list_documents", "read_document"}
+PLANNING_TOOLS = {"list_symbols", "check_data", "propose_plan", "list_documents", "read_document", "list_pool_items", "list_portfolios"}
 DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md"}
 DOCUMENT_CHAR_LIMIT = 20000
 # Once the holdout is evaluated the rules are frozen: nothing may produce a new version.
@@ -392,7 +392,18 @@ def _iso_walk_forward(pool_item_id: str, selected_parameters: list[str], paramet
     }
 
 
+def _iso_pool_rerun(pool_item_id: str) -> dict[str, Any]:
+    from backend.services import pool_service
+
+    rerun = pool_service.rerun_pool_items_to_latest([pool_item_id])
+    if not rerun.get("items"):
+        problems = "; ".join(str(item.get("message")) for item in rerun.get("diagnostics") or [])
+        raise ToolError(f"策略池快照重跑失败：{problems or '未知原因'}")
+    return {"rerun_end": rerun.get("rerun_end") or ""}
+
+
 ISOLATED: dict[str, Callable[..., Any]] = {
+    "pool_rerun": _iso_pool_rerun,
     "backtest": _iso_backtest,
     "optimize": _iso_optimize,
     "heatmap": _iso_heatmap,
@@ -610,13 +621,25 @@ def tool_add_to_pool(state: dict[str, Any], run_id: str, variant: str = "baselin
     return {"pool_item_id": pool_item_id, "name": item.get("display_name") or item.get("strategy_name")}
 
 
+def _snapshot_research_end(detail: dict[str, Any]) -> str:
+    """The last day a snapshot's research looked at; older snapshots fall back to their pool entry date."""
+    config = dict(detail.get("config") or {})
+    item = dict(detail.get("pool_item") or {})
+    return str(config.get("research_end") or item.get("created_at") or "")[:10]
+
+
 def _pool_research_end(state: dict[str, Any], pool_item_id: str) -> str:
-    """Pool snapshots are rerun to today on add, so robustness tools must be capped explicitly."""
+    """Pool snapshots are rerun to today, so robustness tools must be capped at the research end."""
     pool_info = state.get("pool_items", {}).get(pool_item_id)
-    if not pool_info:
-        raise ToolError("只能使用本次会话加入策略池的快照")
-    run_info = state.get("runs", {}).get(pool_info["run_id"]) or {}
-    return research_window(state, run_info["vt_symbol"], run_info["interval"])["research_end"]
+    if pool_info:
+        run_info = state.get("runs", {}).get(pool_info["run_id"]) or {}
+        return research_window(state, run_info["vt_symbol"], run_info["interval"])["research_end"]
+    from backend.services import pool_service
+
+    end = _snapshot_research_end(pool_service.get_pool_item_detail(pool_item_id))
+    if not end:
+        raise ToolError(f"策略池快照 {pool_item_id} 没有研究截止日，无法区分样本内外")
+    return end
 
 
 def tool_run_parameter_heatmap(state: dict[str, Any], pool_item_id: str, x_parameter: str, y_parameter: str, parameter_ranges: dict[str, Any], objective: str = "sharpe", **_: Any) -> dict[str, Any]:
@@ -753,6 +776,125 @@ def tool_propose_plan(state: dict[str, Any], **plan: Any) -> dict[str, Any]:
     return {"approved": True, "next": "用户已确认计划，按计划执行，完成后 finish"}
 
 
+def tool_list_pool_items(state: dict[str, Any], vt_symbol: str = "", **_: Any) -> dict[str, Any]:
+    from backend.services import pool_service
+
+    items = []
+    for item in pool_service.list_pool_items(vt_symbol=vt_symbol or None, limit=200):
+        pool_item_id = str(item.get("pool_item_id"))
+        try:
+            research_end = _snapshot_research_end(pool_service.get_pool_item_detail(pool_item_id))
+        except FileNotFoundError:
+            research_end = ""
+        items.append({
+            "pool_item_id": pool_item_id,
+            "name": item.get("display_name") or item.get("strategy_name"),
+            "vt_symbol": item.get("vt_symbol"),
+            "entered": str(item.get("created_at") or "")[:10],
+            "research_end": research_end,
+            "from_this_session": pool_item_id in state.get("pool_items", {}),
+        })
+    return {"count": len(items), "items": items}
+
+
+def tool_analyze_pool_item(state: dict[str, Any], pool_item_id: str, rerun: bool = True, **_: Any) -> dict[str, Any]:
+    """Rerun a pooled strategy to today and compare its record before and after the research end."""
+    from backend.services import pool_service
+
+    rerun_end = ""
+    if rerun:
+        rerun_end = run_isolated("pool_rerun", {"pool_item_id": pool_item_id}, LONG_TIMEOUT_SECONDS)["rerun_end"]
+    detail = pool_service.get_pool_item_detail(pool_item_id)
+    item = dict(detail.get("pool_item") or {})
+    boundary = _snapshot_research_end(detail)
+    daily = list(dict(detail.get("daily_results") or {}).get("data") or [])
+    trades = list(dict(detail.get("trades") or {}).get("data") or [])
+    after_start = (date.fromisoformat(boundary) + timedelta(days=1)).isoformat() if boundary else "9999-12-31"
+    before_days, after_days = split_at(daily, after_start, "date")
+    before_trades, after_trades = split_at(trades, after_start, "datetime")
+    before = summarize_backtest({}, before_days, before_trades)
+    after = summarize_backtest({}, after_days, after_trades)
+    months = max(1, len(before_days) / 21)
+    notes = []
+    if not after_days:
+        notes.append("研究截止日之后还没有数据，无法判断样本外表现")
+    elif len(after_trades) < MIN_HOLDOUT_TRADES:
+        notes.append(f"样本外只有 {len(after_trades)} 笔成交，结论不可靠")
+    return {
+        "pool_item_id": pool_item_id,
+        "name": item.get("display_name") or item.get("strategy_name"),
+        "vt_symbol": item.get("vt_symbol"),
+        "research_end": boundary,
+        "rerun_end": rerun_end,
+        "in_sample": before,
+        "out_of_sample": after,
+        "in_sample_trades_per_month": round(len(before_trades) / months, 2),
+        "out_of_sample_trades_per_month": round(len(after_trades) / max(1, len(after_days) / 21), 2) if after_days else None,
+        "out_of_sample_monthly": detail_view("monthly", after_days, after_trades)["monthly_unit_return_pct"] if after_days else {},
+        "notes": notes,
+    }
+
+
+def tool_list_portfolios(state: dict[str, Any], **_: Any) -> dict[str, Any]:
+    from backend.services import portfolio_service
+
+    items = []
+    for item in portfolio_service.list_portfolios():
+        metrics = dict(item.get("metrics") or {})
+        items.append({
+            "portfolio_id": item.get("portfolio_id"),
+            "name": item.get("name"),
+            "metrics": {key: metrics.get(key) for key in ("total_return", "sharpe", "max_drawdown", "trading_days") if key in metrics},
+            "stale_sources": item.get("stale_source_count"),
+        })
+    return {"count": len(items), "items": items}
+
+
+def _portfolio_summary(detail: dict[str, Any]) -> dict[str, Any]:
+    portfolio = dict(detail.get("portfolio") or {})
+    snapshot = dict(detail.get("snapshot") or {})
+    metrics = dict(snapshot.get("metrics") or {})
+    # Portfolio snapshots store daily rows as a plain list (pool snapshots wrap them in {"data": ...}).
+    raw_rows = snapshot.get("daily_results") or []
+    rows = list(raw_rows.get("data") or []) if isinstance(raw_rows, dict) else list(raw_rows)
+    monthly: dict[str, float] = defaultdict(float)
+    for row in rows:
+        monthly[str(row.get("date") or "")[:7]] += _number(row.get("daily_return")) or 0.0
+    keep_component = ("pool_item_id", "strategy_name", "vt_symbol", "weight", "effective_weight", "total_return", "weighted_contribution", "max_drawdown", "cash_ratio")
+    return {
+        "portfolio_id": portfolio.get("portfolio_id"),
+        "name": portfolio.get("name"),
+        "period": f"{rows[0].get('date')}～{rows[-1].get('date')}" if rows else "",
+        "metrics": {key: metrics.get(key) for key in ("total_return", "annual_return", "max_drawdown", "sharpe", "calmar", "trade_count", "average_cash_weight") if key in metrics},
+        "components": [{key: component.get(key) for key in keep_component} for component in snapshot.get("components") or []],
+        "recent_monthly_return_pct": {month: round(value, 3) for month, value in sorted(monthly.items())[-12:]},
+        "stale_sources": detail.get("stale_pool_item_ids") or [],
+    }
+
+
+def tool_create_portfolio(state: dict[str, Any], name: str, components: list[dict[str, Any]], description: str = "", **_: Any) -> dict[str, Any]:
+    from backend.services import portfolio_service
+
+    cleaned = [{"pool_item_id": str(item.get("pool_item_id")), "weight": float(item.get("weight") or 1.0)} for item in components or []]
+    if len(cleaned) < 2:
+        raise ToolError("组合至少需要 2 个策略池快照")
+    detail = portfolio_service.create_portfolio({
+        "name": name[:80],
+        "description": (description or "研究助手创建")[:1000],
+        # Same default as the workbench form; returns are unit-position, so this only scales P&L figures.
+        "virtual_capital": 1_000_000.0,
+        "components": cleaned,
+    })
+    return _portfolio_summary(detail)
+
+
+def tool_analyze_portfolio(state: dict[str, Any], portfolio_id: str, refresh: bool = False, **_: Any) -> dict[str, Any]:
+    from backend.services import portfolio_service
+
+    detail = portfolio_service.refresh_portfolio(portfolio_id) if refresh else portfolio_service.get_portfolio_detail(portfolio_id)
+    return _portfolio_summary(detail)
+
+
 def tool_finish(state: dict[str, Any], report: str, verdict: str, **_: Any) -> dict[str, Any]:
     state["finished"] = True
     return {"verdict": verdict, "report": report}
@@ -772,6 +914,11 @@ HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "run_walk_forward": tool_run_walk_forward,
     "evaluate_holdout": tool_evaluate_holdout,
     "cost_stress": tool_cost_stress,
+    "list_pool_items": tool_list_pool_items,
+    "analyze_pool_item": tool_analyze_pool_item,
+    "list_portfolios": tool_list_portfolios,
+    "create_portfolio": tool_create_portfolio,
+    "analyze_portfolio": tool_analyze_portfolio,
     "propose_plan": tool_propose_plan,
     "list_documents": tool_list_documents,
     "read_document": tool_read_document,
@@ -783,6 +930,10 @@ def ui_hint(name: str, result: dict[str, Any]) -> dict[str, Any] | None:
     """Where the workbench should navigate to show what the tool just did."""
     if name in {"backtest_strategy", "run_optimization", "evaluate_holdout"} and result.get("run_id"):
         return {"page": "optimize", "run_id": result["run_id"]}
+    if name == "analyze_pool_item" and result.get("pool_item_id"):
+        return {"page": "research", "pool_item_id": result["pool_item_id"]}
+    if name in {"create_portfolio", "analyze_portfolio"} and result.get("portfolio_id"):
+        return {"page": "portfolio", "portfolio_id": result["portfolio_id"]}
     if name == "add_to_pool" and result.get("pool_item_id"):
         return {"page": "pool", "pool_item_id": result["pool_item_id"]}
     if name in {"run_parameter_heatmap", "run_walk_forward"} and result.get("pool_item_id"):
@@ -851,11 +1002,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             ["run_id", "parameter_ranges"]),
     _schema("add_to_pool", "把 run 的某个版本加入策略池（需要用户确认）。测试集评估后只能入池评估过的全区间版本；入池后可以做热力图和滚动优化。结论为放弃的策略不要入池。",
             {"run_id": _STR, "variant": _STR, "note": _STR}, ["run_id"]),
-    _schema("run_parameter_heatmap", "对策略池快照做双参数稳定性热力图（最多 100 组）。消耗 1 次回测预算。",
+    _schema("list_pool_items", "列出策略池里已入池的策略（包括以前入池的），可按标的过滤。", {"vt_symbol": _STR}, []),
+    _schema("analyze_pool_item", "分析一个已入池策略：先重跑到最新数据，再按研究截止日拆成样本内和样本外两段，比较收益、Sharpe、回撤、成交频率，并给出样本外月度收益，用来判断入池后是否失效。",
+            {"pool_item_id": _STR, "rerun": {"type": "boolean", "description": "是否先重跑到今天，默认 true"}}, ["pool_item_id"]),
+    _schema("list_portfolios", "列出已有的虚拟组合及其收益、Sharpe、回撤。", {}, []),
+    _schema("create_portfolio", "用策略池快照按相对权重创建虚拟组合（需要用户确认），返回组合表现和各成分贡献。",
+            {"name": _STR, "description": _STR,
+             "components": {"type": "array", "items": {"type": "object", "properties": {"pool_item_id": _STR, "weight": {"type": "number"}}, "required": ["pool_item_id"]}}},
+            ["name", "components"]),
+    _schema("analyze_portfolio", "读取一个虚拟组合的表现、成分贡献和最近 12 个月月度收益；refresh=true 时先用成分的最新曲线重算。",
+            {"portfolio_id": _STR, "refresh": {"type": "boolean"}}, ["portfolio_id"]),
+    _schema("run_parameter_heatmap", "对策略池快照做双参数稳定性热力图（最多 100 组），只用研究截止日之前的数据。消耗 1 次回测预算。",
             {"pool_item_id": _STR, "x_parameter": _STR, "y_parameter": _STR, "parameter_ranges": _RANGES,
              "objective": {"type": "string", "enum": ["sharpe", "excess_return"]}},
             ["pool_item_id", "x_parameter", "y_parameter", "parameter_ranges"]),
-    _schema("run_walk_forward", "对策略池快照做滚动优化样本外检验（每窗口最多 100 组，测试窗 6 个月）。消耗 1 次回测预算。",
+    _schema("run_walk_forward", "对策略池快照做滚动优化样本外检验（每窗口最多 100 组，测试窗 6 个月），只用研究截止日之前的数据。消耗 1 次回测预算。",
             {"pool_item_id": _STR, "parameter_ranges": _RANGES, "training_months": {"type": "integer"}},
             ["pool_item_id", "parameter_ranges"]),
     _schema("cost_stress", "成本压力测试：同样的规则、参数和研究期，把手续费和滑点乘以 multiplier 再回测，看收益保留多少。不改变规则，测试集评估后也可以用。消耗 1 次回测预算。",

@@ -334,3 +334,21 @@ def test_messages_sent_during_a_run_reach_the_model_before_its_next_call(monkeyp
     users = [event for event in payload["events"] if event["type"] == "user"]
     assert users[-1]["queued"] is True
 
+
+def test_plan_is_not_confirmed_again_after_plan_mode_is_turned_off(monkeypatch, isolated_agent):
+    plan = {"goal": "g", "vt_symbol": "511380.SSE", "strategy": "s", "steps": ["a"]}
+    provider = FakeProvider([
+        {"content": "先问一下周期。", "tool_calls": [], "usage": {}},
+        {"content": "", "tool_calls": [_call("c1", "propose_plan", plan)], "usage": {}},
+        {"content": "直接开始。", "tool_calls": [], "usage": {}},
+    ])
+    monkeypatch.setattr(agent, "build_provider", lambda: provider)
+
+    created = agent.create_session("研究 511380", plan_mode=True)
+    _wait(created["session_id"], {"idle"})
+    agent.send_message(created["session_id"], "用 30 分钟，直接做", plan_mode=False)
+    payload = _wait(created["session_id"], {"idle", "error"})
+
+    assert payload["status"] == "idle"
+    assert not any(event["type"] == "confirm_request" for event in payload["events"])
+    assert any(message["role"] == "system" and "规划模式已关闭" in message["content"] for message in provider.seen[1])

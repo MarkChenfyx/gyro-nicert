@@ -56,6 +56,9 @@ PLAN_MODE_NOTE = """当前是规划模式：
 - 计划确认前，平台会拒绝回测、优化等工具。"""
 
 
+PLAN_MODE_OFF_NOTE = "规划模式已关闭：不需要再用 propose_plan 提交计划或等待确认，按用户的要求直接执行。"
+
+
 def _now() -> str:
     return now_beijing().isoformat(timespec="seconds")
 
@@ -159,9 +162,13 @@ class AgentSession:
             self.state["holdout_used"] = False
         self._close_dangling_calls()
         # Plan mode applies until a plan is approved; turning it off lifts the gate.
+        was_planning = bool(self.state.get("plan_mode"))
         self.state["plan_mode"] = bool(plan_mode)
         if plan_mode and not self.state.get("plan_approved"):
             self.messages.append({"role": "system", "content": PLAN_MODE_NOTE})
+        elif was_planning and not plan_mode:
+            # The earlier plan-mode note stays in history; say explicitly that it no longer applies.
+            self.messages.append({"role": "system", "content": PLAN_MODE_OFF_NOTE})
         self.messages.append({"role": "user", "content": user_message})
         self.emit("user", content=user_message, plan_mode=bool(plan_mode))
         self._stop = False
@@ -267,7 +274,7 @@ class AgentSession:
         result: dict[str, Any]
         if self._stop:
             result = {"error": "用户已停止研究"}
-        elif name in tools.CONFIRM_TOOLS and not self._confirm(call_id, name, arguments):
+        elif self._needs_confirmation(name) and not self._confirm(call_id, name, arguments):
             result = (
                 {"rejected": True, "message": "用户想修改计划：停下来，用文字问清楚要怎么改，不要继续执行"}
                 if name == "propose_plan"
@@ -287,6 +294,12 @@ class AgentSession:
                 self.emit("tool_error", call_id=call_id, tool=name, message=result["error"])
         self.messages.append({"role": "tool", "tool_call_id": call_id, "content": tools.compact_json(result)})
         self.save()
+
+    def _needs_confirmation(self, name: str) -> bool:
+        # A plan only waits for the user in plan mode; with it off, the plan is recorded and work goes on.
+        if name == "propose_plan":
+            return bool(self.state.get("plan_mode"))
+        return name in tools.CONFIRM_TOOLS
 
     def _confirm(self, call_id: str, name: str, arguments: dict[str, Any]) -> bool:
         self.pending = {"call_id": call_id, "tool": name, "arguments": arguments}

@@ -1,5 +1,5 @@
 import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Modal, Select, Switch, Tag, Tooltip, message } from "antd";
+import { Button, Input, Modal, Select, Spin, Switch, Tag, Tooltip, message } from "antd";
 import {
   AgentEvent,
   AgentSession,
@@ -60,8 +60,8 @@ const EXAMPLES = [
 ];
 
 type Step =
-  | { kind: "user" | "assistant"; key: string; text: string; planMode?: boolean }
-  | { kind: "tool"; key: string; callId: string; tool: string; args: Record<string, any>; status: "running" | "done" | "error" | "rejected"; result?: any; ui?: AgentUiHint | null; error?: string; confirm?: "pending" | "approved" | "rejected" }
+  | { kind: "user" | "assistant"; key: string; text: string; planMode?: boolean; queued?: boolean }
+  | { kind: "tool"; key: string; callId: string; tool: string; args: Record<string, any>; startedAt: string; status: "running" | "done" | "error" | "rejected"; result?: any; ui?: AgentUiHint | null; error?: string; confirm?: "pending" | "approved" | "rejected" }
   | { kind: "report"; key: string; verdict: string; report: string }
   | { kind: "notice"; key: string; text: string; tone: "error" | "info" };
 
@@ -77,9 +77,9 @@ function buildSteps(events: AgentEvent[]): Step[] {
       }
     }
     if (event.type === "user" || event.type === "assistant") {
-      steps.push({ kind: event.type, key, text: String(event.content || ""), planMode: Boolean(event.plan_mode) });
+      steps.push({ kind: event.type, key, text: String(event.content || ""), planMode: Boolean(event.plan_mode), queued: Boolean(event.queued) });
     } else if (event.type === "tool_call") {
-      const step: Extract<Step, { kind: "tool" }> = { kind: "tool", key, callId: event.call_id, tool: event.tool, args: event.arguments || {}, status: "running" };
+      const step: Extract<Step, { kind: "tool" }> = { kind: "tool", key, callId: event.call_id, tool: event.tool, args: event.arguments || {}, startedAt: event.at, status: "running" };
       tools.set(event.call_id, step);
       steps.push(step);
     } else if (event.type === "tool_result" || event.type === "tool_error" || event.type === "confirm_request" || event.type === "confirm_result") {
@@ -329,9 +329,29 @@ function speechRecognitionClass(): (new () => SpeechRecognitionLike) | null {
   return scope.SpeechRecognition || scope.webkitSpeechRecognition || null;
 }
 
-function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
+function elapsedText(since: string, now: number) {
+  const started = Date.parse(since);
+  if (!Number.isFinite(started)) return "";
+  const seconds = Math.max(0, Math.round((now - started) / 1000));
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+}
+
+// Ticks once a second while something is running, so waiting shows a live timer.
+function useNow(active: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+function ToolCard({ step, sessionStatus, now, onNavigate, onConfirm }: {
   step: Extract<Step, { kind: "tool" }>;
   sessionStatus: string;
+  now: number;
   onNavigate: (hint: AgentUiHint) => void;
   onConfirm: (approved: boolean) => void;
 }) {
@@ -346,7 +366,7 @@ function ToolCard({ step, sessionStatus, onNavigate, onConfirm }: {
       <div className="agent-tool-head">
         <span className="agent-tool-dot" />
         <span className="agent-tool-name">{TOOL_LABELS[step.tool] || step.tool}</span>
-        {running && <span className="agent-tool-state">运行中…</span>}
+        {running && <span className="agent-tool-state"><Spin size="small" /> 运行中 · {elapsedText(step.startedAt, now)}</span>}
         {step.status === "error" && <span className="agent-tool-state is-error">失败</span>}
         {step.status === "rejected" && <span className="agent-tool-state is-error">{isPlan ? "需要修改" : "已拒绝"}</span>}
         {isPlan && step.status === "done" && <span className="agent-tool-state">已确认</span>}
@@ -516,6 +536,7 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
 
   const sessionId = session?.session_id;
   const sessionActive = session ? ACTIVE.has(session.status) : false;
+  const now = useNow(sessionActive);
 
   useEffect(() => {
     if (!sessionId || !sessionActive) return;
@@ -563,7 +584,8 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
     recognitionRef.current?.stop();
     setSending(true);
     try {
-      if (session && !ACTIVE.has(session.status)) {
+      if (session) {
+        // While a run is in progress the backend queues this and hands it over before the next step.
         setSession(await sendAgentMessage(session.session_id, content, planMode));
       } else {
         lastSeqRef.current = -1;
@@ -648,7 +670,7 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
           </div>
         )}
         {steps.map((step) => {
-          if (step.kind === "user") return <div key={step.key} className="agent-msg is-user">{step.planMode && <span className="agent-msg-tag">规划</span>}{step.text}</div>;
+          if (step.kind === "user") return <div key={step.key} className="agent-msg is-user">{step.queued && <span className="agent-msg-tag">补充</span>}{step.planMode && <span className="agent-msg-tag">规划</span>}{step.text}</div>;
           if (step.kind === "assistant") return <div key={step.key} className="agent-msg is-assistant"><Markdown text={step.text} /></div>;
           if (step.kind === "notice") return <div key={step.key} className={`agent-notice is-${step.tone}`}>{step.text}</div>;
           if (step.kind === "report") {
@@ -663,10 +685,16 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
               </div>
             );
           }
-          return <ToolCard key={step.key} step={step as Extract<Step, { kind: "tool" }>} sessionStatus={session?.status || ""} onNavigate={onNavigate} onConfirm={(approved) => void confirm(approved)} />;
+          return <ToolCard key={step.key} step={step as Extract<Step, { kind: "tool" }>} sessionStatus={session?.status || ""} now={now} onNavigate={onNavigate} onConfirm={(approved) => void confirm(approved)} />;
         })}
         {session && session.status === "running" && !steps.some((step) => step.kind === "tool" && step.status === "running") && (
-          <div className="agent-thinking">思考中…</div>
+          <div className="agent-thinking">
+            <Spin size="small" />
+            <div>
+              <strong>正在思考下一步 · 已 {elapsedText(events[events.length - 1]?.at || "", now)}</strong>
+              <span>模型在读结果、决定下一步；做规划或写长报告时可能需要 1～3 分钟。等待时可以继续输入补充要求。</span>
+            </div>
+          </div>
         )}
       </div>
 
@@ -674,9 +702,8 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
         <Input.TextArea
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
-          placeholder={sessionActive ? "研究进行中…" : session ? "继续追问或给出新指令" : "例如：帮我研究 511380 的均线突破策略"}
+          placeholder={sessionActive ? "研究进行中，可以继续补充要求，会在它下一步之前送达" : session ? "继续追问或给出新指令" : "例如：帮我研究 511380 的均线突破策略"}
           autoSize={{ minRows: 2, maxRows: 6 }}
-          disabled={sessionActive}
           onPressEnter={(event) => {
             if (!event.shiftKey) {
               event.preventDefault();
@@ -719,9 +746,8 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
               </Button>
             </Tooltip>
           )}
-          {sessionActive
-            ? <Button danger onClick={() => void stop()}>停止</Button>
-            : <Button type="primary" loading={sending} disabled={!draft.trim()} onClick={() => void send(draft)}>发送</Button>}
+          {sessionActive && <Button danger onClick={() => void stop()}>停止</Button>}
+          <Button type="primary" loading={sending} disabled={!draft.trim()} onClick={() => void send(draft)}>{sessionActive ? "补充" : "发送"}</Button>
         </div>
       </footer>
 

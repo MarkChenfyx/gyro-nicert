@@ -304,3 +304,33 @@ def test_cost_stress_scales_costs_on_the_same_period(monkeypatch):
     with pytest.raises(tools.ToolError):
         tools.execute_tool("cost_stress", {"run_id": "r1", "multiplier": 10}, state)
 
+
+def test_messages_sent_during_a_run_reach_the_model_before_its_next_call(monkeypatch, isolated_agent):
+    import threading
+
+    release = threading.Event()
+
+    class SlowProvider(FakeProvider):
+        def complete_with_tools(self, messages, tools_schema):
+            if not self.seen:
+                release.wait(5)
+            return super().complete_with_tools(messages, tools_schema)
+
+    provider = SlowProvider([
+        {"content": "先想想。", "tool_calls": [], "usage": {}},
+        {"content": "收到补充，按 60 分钟做。", "tool_calls": [], "usage": {}},
+    ])
+    monkeypatch.setattr(agent, "build_provider", lambda: provider)
+
+    created = agent.create_session("研究 511380")
+    queued = agent.send_message(created["session_id"], "改用 60 分钟 K 线")
+    assert queued["status"] == "running"
+    release.set()
+    payload = _wait(created["session_id"], {"idle", "error"})
+
+    assert payload["status"] == "idle"
+    assert len(provider.seen) == 2
+    assert provider.seen[1][-1]["content"] == "（研究进行中用户补充）改用 60 分钟 K 线"
+    users = [event for event in payload["events"] if event["type"] == "user"]
+    assert users[-1]["queued"] is True
+

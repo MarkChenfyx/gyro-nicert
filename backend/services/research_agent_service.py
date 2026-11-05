@@ -84,6 +84,9 @@ class AgentSession:
         self._approved = False
         self._stop = False
         self._thread: threading.Thread | None = None
+        # Messages sent while a run is in progress; handed to the model before its next call.
+        self._inbox: list[str] = []
+        self._inbox_lock = threading.Lock()
 
     @property
     def directory(self) -> Path:
@@ -139,8 +142,16 @@ class AgentSession:
 
     # -- control -----------------------------------------------------------
     def start(self, user_message: str, plan_mode: bool = False) -> None:
-        if self.status in ACTIVE_STATUSES:
-            raise ValueError("研究助手正在运行，请等待完成或先停止")
+        with self._inbox_lock:
+            if self.status in ACTIVE_STATUSES:
+                self._inbox.append(user_message)
+                queued = True
+            else:
+                queued = False
+        if queued:
+            self.emit("user", content=user_message, queued=True)
+            self.save()
+            return
         if self.state.get("finished"):
             self.state["finished"] = False
             # A new request after a finished study gets its own plan and its own holdout check.
@@ -183,13 +194,41 @@ class AgentSession:
             self._decision.set()
 
     # -- loop --------------------------------------------------------------
+    def _drain_inbox(self) -> bool:
+        with self._inbox_lock:
+            pending, self._inbox = self._inbox, []
+        for text in pending:
+            self.messages.append({"role": "user", "content": f"（研究进行中用户补充）{text}"})
+        return bool(pending)
+
+    def _settle(self, status: str, message: str | None = None) -> bool:
+        """End the run unless a message arrived meanwhile; then the loop must keep going."""
+        with self._inbox_lock:
+            if self._inbox and status in {"idle", "finished"}:
+                return False
+            self.status = status
+        self.emit("status", status=status, **({"message": message} if message else {}))
+        self.save()
+        return True
+
     def _run(self) -> None:
         try:
             provider = build_provider()
-            for _ in range(MAX_MODEL_CALLS_PER_MESSAGE):
+            calls_made = 0
+            while True:
                 if self._stop:
-                    self._finish("stopped", "已按用户要求停止")
+                    with self._inbox_lock:
+                        self._inbox.clear()
+                    self._settle("stopped", "已按用户要求停止")
                     return
+                if self._drain_inbox():
+                    calls_made = 0
+                if calls_made >= MAX_MODEL_CALLS_PER_MESSAGE:
+                    self.emit("assistant", content=f"本轮已调用模型 {MAX_MODEL_CALLS_PER_MESSAGE} 次，先停在这里。需要继续请再发一条消息。")
+                    if self._settle("idle"):
+                        return
+                    continue
+                calls_made += 1
                 reply = provider.complete_with_tools(self.messages, tools.TOOL_SCHEMAS)
                 usage = reply.pop("usage", {})
                 self.usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
@@ -201,18 +240,19 @@ class AgentSession:
                     self.emit("assistant", content=reply["content"])
                 self.save()
                 if not calls:
-                    self._finish("idle")
-                    return
+                    if self._settle("idle"):
+                        return
+                    continue
                 for call in calls:
                     self._handle_call(call)
-                    if self.state.get("finished"):
-                        self._finish("finished")
+                if self.state.get("finished"):
+                    if self._settle("finished"):
                         return
-            self.emit("assistant", content=f"本轮已调用模型 {MAX_MODEL_CALLS_PER_MESSAGE} 次，先停在这里。需要继续请再发一条消息。")
-            self._finish("idle")
+                    # The user added something after the report; keep the conversation going.
+                    self.state["finished"] = False
         except Exception as exc:
             self.emit("error", message=str(exc))
-            self._finish("error")
+            self._settle("error")
 
     def _handle_call(self, call: dict[str, Any]) -> None:
         function = dict(call.get("function") or {})
@@ -262,10 +302,6 @@ class AgentSession:
         self.save()
         return approved
 
-    def _finish(self, status: str, message: str | None = None) -> None:
-        self.status = status
-        self.emit("status", status=status, **({"message": message} if message else {}))
-        self.save()
 
 
 def _display_arguments(arguments: dict[str, Any]) -> dict[str, Any]:

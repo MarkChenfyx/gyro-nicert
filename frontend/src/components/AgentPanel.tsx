@@ -336,6 +336,10 @@ function elapsedText(since: string, now: number) {
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 
+function latestTime(...values: string[]) {
+  return values.reduce((latest, value) => (Date.parse(value) > Date.parse(latest || "0") ? value : latest), "");
+}
+
 // Ticks once a second while something is running, so waiting shows a live timer.
 function useNow(active: boolean) {
   const [now, setNow] = useState(() => Date.now());
@@ -416,6 +420,8 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  // When the user last sent something; the new turn's timer starts here, not at the previous turn's last event.
+  const [sentAt, setSentAt] = useState("");
   const [autoNavigate, setAutoNavigate] = useState(true);
   const [planMode, setPlanMode] = useState(() => {
     try {
@@ -583,6 +589,7 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
     if (!content || sending) return;
     recognitionRef.current?.stop();
     setSending(true);
+    setSentAt(new Date().toISOString());
     try {
       if (session) {
         // While a run is in progress the backend queues this and hands it over before the next step.
@@ -691,7 +698,7 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
           <div className="agent-thinking">
             <Spin size="small" />
             <div>
-              <strong>正在思考下一步 · 已 {elapsedText(events[events.length - 1]?.at || "", now)}</strong>
+              <strong>正在思考下一步 · 已 {elapsedText(latestTime(events[events.length - 1]?.at || "", sentAt), now)}</strong>
               <span>模型在读结果、决定下一步；做规划或写长报告时可能需要 1～3 分钟。等待时可以继续输入补充要求。</span>
             </div>
           </div>

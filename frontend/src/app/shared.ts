@@ -221,7 +221,7 @@ export function loadOptimizeDraft(): Record<string, any> {
 
 export const zh = {
   workbench: "\u91cf\u5316\u7814\u7a76\u5de5\u4f5c\u53f0",
-  subtitle: "策略研究、回测优化与实盘跟踪的统一入口。",
+  subtitle: "策略研究、回测优化与研究助手的统一入口。",
   launchFlow: UI_TEXT.page.launch,
   generate: UI_TEXT.page.generate,
   optimize: UI_TEXT.page.optimize,

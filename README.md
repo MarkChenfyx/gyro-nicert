@@ -126,6 +126,10 @@ GYRO_RQDATA_PASSWORD=你的密码
 
 不要提交 `.env`、RQData 密码或模型 API Key。
 
+## 服务器 / 演示运行（无需 Node）
+
+`frontend/dist` 已随代码提交，后端在同一端口直接提供页面。双击 `start-server.bat`（优先使用项目内 `.venv`），或运行 `python scripts/serve.py`，然后在浏览器打开 <http://127.0.0.1:8000>。前端改动后需在本地执行 `npm --prefix frontend run build` 并提交 `frontend/dist`。
+
 ## 本地开发
 
 最简单的方式是在项目根目录双击 `start.bat`，或只运行一条命令：

@@ -58,6 +58,11 @@ def upload_document(payload: AgentDocumentRequest) -> dict:
     return research_agent_service.save_document(payload.filename, payload.content_base64)
 
 
+@router.delete("/sessions/{session_id}")
+def delete_session(session_id: str) -> dict:
+    return research_agent_service.delete_session(session_id)
+
+
 @router.post("/sessions/{session_id}/stop")
 def stop(session_id: str) -> dict:
     return research_agent_service.stop(session_id)

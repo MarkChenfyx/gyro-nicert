@@ -378,6 +378,18 @@ def confirm(session_id: str, approved: bool) -> dict[str, Any]:
     return session.meta()
 
 
+def delete_session(session_id: str) -> dict[str, Any]:
+    """Remove a conversation from history; runs, pool snapshots and portfolios it created stay."""
+    import shutil
+
+    session = _get(session_id)
+    session.stop()
+    with _registry_lock:
+        _sessions.pop(session_id, None)
+    shutil.rmtree(AGENT_ROOT / session_id, ignore_errors=True)
+    return {"deleted": True, "session_id": session_id}
+
+
 def stop(session_id: str) -> dict[str, Any]:
     session = _get(session_id)
     session.stop()

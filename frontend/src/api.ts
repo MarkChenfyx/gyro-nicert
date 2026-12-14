@@ -487,3 +487,7 @@ export function uploadAgentDocument(filename: string, contentBase64: string) {
     body: JSON.stringify({ filename, content_base64: contentBase64 })
   });
 }
+
+export function deleteAgentSession(sessionId: string) {
+  return request<{ deleted: boolean }>(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+}

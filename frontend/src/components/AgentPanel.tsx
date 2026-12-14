@@ -1,10 +1,11 @@
 import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Modal, Select, Spin, Switch, Tag, Tooltip, message } from "antd";
+import { Button, Input, Modal, Popconfirm, Select, Spin, Switch, Tag, Tooltip, message } from "antd";
 import {
   AgentEvent,
   AgentSession,
   confirmAgentAction,
   createAgentSession,
+  deleteAgentSession,
   getAgentSession,
   listAgentSessions,
   sendAgentMessage,
@@ -466,11 +467,11 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
   });
   const [resizing, setResizing] = useState(false);
 
-  // Drag the left edge to resize; the panel is anchored 12px from the right edge.
+  // Drag the left edge to resize; the panel is docked to the right edge.
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     setResizing(true);
-    const move = (moveEvent: PointerEvent) => setWidth(clampWidth(window.innerWidth - moveEvent.clientX - 12));
+    const move = (moveEvent: PointerEvent) => setWidth(clampWidth(window.innerWidth - moveEvent.clientX));
     const stop = () => {
       setResizing(false);
       window.removeEventListener("pointermove", move);
@@ -479,6 +480,10 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);
   };
+
+  useEffect(() => {
+    document.documentElement.style.setProperty("--agent-width", `${width}px`);
+  }, [width]);
 
   useEffect(() => {
     if (resizing) return;
@@ -691,6 +696,20 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
     }
   };
 
+  const removeSession = async () => {
+    if (!session) return;
+    try {
+      await deleteAgentSession(session.session_id);
+      setSession(null);
+      setEvents([]);
+      lastSeqRef.current = -1;
+      void refreshSessions();
+      message.success("已删除这个会话");
+    } catch (error) {
+      message.error(String(error instanceof Error ? error.message : error));
+    }
+  };
+
   const newSession = () => {
     setSession(null);
     setEvents([]);
@@ -729,6 +748,19 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
           options={sessions.map((item) => ({ value: item.session_id, label: `${item.title} · ${STATUS_TEXT[item.status] || item.status}` }))}
           popupMatchSelectWidth={360}
         />
+        {session && (
+          <Popconfirm
+            title="删除这个会话？"
+            description="只删除对话记录，已生成的回测、策略池和组合保留。"
+            okText="删除"
+            cancelText="取消"
+            onConfirm={() => void removeSession()}
+          >
+            <Tooltip title="删除当前会话">
+              <Button size="small" type="text" danger aria-label="删除当前会话">✕</Button>
+            </Tooltip>
+          </Popconfirm>
+        )}
         {session && (
           <span className="agent-budget">
             回测 {session.experiments_used}/{session.experiments_limit} · 测试集{session.holdout_used ? "已用" : "未用"} · {Math.round(tokens / 1000)}k tokens

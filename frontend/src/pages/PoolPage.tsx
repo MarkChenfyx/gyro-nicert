@@ -675,11 +675,12 @@ export default function PoolPage({
       },
       {
         title: "操作",
-        width: 86,
+        width: 110,
+        fixed: "right",
         render: (_, record) => (
           <div className="strategy-pool-action-stack">
-            <Button size="small" danger onClick={() => handleDeletePoolItem(String(record.pool_item_id))}>{UI_TEXT.action.removeFromPool}</Button>
             <Button size="small" onClick={() => openItem(record)}>{UI_TEXT.action.viewDetails}</Button>
+            <Button size="small" danger onClick={() => handleDeletePoolItem(String(record.pool_item_id))}>{UI_TEXT.action.removeFromPool}</Button>
           </div>
         )
       }
@@ -782,12 +783,11 @@ export default function PoolPage({
   ];
 
   return (
-    <section className="view is-active">
+    <section className="view is-active strategy-pool-view">
       <div className="hero-band library-hero-band">
         <div>
-          <p className="eyebrow">Quanta</p>
           <h2>{zh.pool}</h2>
-          <p className="hero-copy">已经确认的策略快照会集中放在这里，方便筛选、对比和查看详情。</p>
+          <p className="hero-copy">筛选策略快照，比较收益与成交表现。</p>
         </div>
         <div className="hero-metrics">
           <div className="metric-tile"><div className="metric-value">{poolItems.length}</div><div className="metric-label">{UI_TEXT.term.poolSnapshot}</div></div>
@@ -798,10 +798,7 @@ export default function PoolPage({
 
       <section className="band library-shell">
         <div className="library-section-head">
-          <div>
-            <h3>筛选条件</h3>
-            <p>选择交易标的、搜索策略，然后勾选要对比的策略快照。</p>
-          </div>
+          <h3>筛选条件</h3>
           <Button onClick={() => refreshPool().catch((error) => message.error(String(error)))}>{zh.refresh}</Button>
         </div>
         <div className="strategy-pool-filter-grid">
@@ -838,7 +835,7 @@ export default function PoolPage({
                 ["top_excess", "超额收益最高"],
                 ["recent", "最近加入"]
               ] as Array<[string, string]>).map(([key, label]) => (
-                <button type="button" key={key} className={selectionMode === key ? "is-active" : ""} onClick={() => applyPreset(key)}>{label}</button>
+                <button type="button" key={key} aria-pressed={selectionMode === key} className={selectionMode === key ? "is-active" : ""} onClick={() => applyPreset(key)}>{label}</button>
               ))}
             </div>
           </div>

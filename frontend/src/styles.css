@@ -82,12 +82,14 @@ textarea:focus-visible {
 }
 
 .shell {
+  --sidebar-width: 248px;
+  --panel-width: min(var(--agent-width), max(360px, 100% - var(--sidebar-width) - 480px));
   min-height: 100vh;
   width: 100%;
 }
 
 .sidebar {
-  width: 248px;
+  width: var(--sidebar-width);
   background: var(--sidebar);
   color: var(--text);
   padding: 18px 14px;
@@ -105,23 +107,25 @@ textarea:focus-visible {
 }
 
 .workspace {
-  width: calc(100% - 248px);
-  margin-left: 248px;
+  width: calc(100% - var(--sidebar-width));
+  margin-left: var(--sidebar-width);
   padding: 20px 24px 32px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
   min-width: 0;
 }
 
 .view {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
   min-width: 0;
 }
 
 .brand-block {
   display: grid;
-  gap: 10px;
+  gap: 6px;
   padding: 4px 2px 10px;
 }
 
@@ -171,9 +175,13 @@ textarea:focus-visible {
 }
 
 .brand-block h1 {
-  font-size: 24px;
-  line-height: 1.08;
+  font-size: 21px;
+  line-height: 1.3;
   color: #1f2937;
+}
+
+.sidebar-copy {
+  margin: 0;
 }
 
 .sidebar-copy,
@@ -367,11 +375,17 @@ textarea:focus-visible {
   gap: 8px;
 }
 
+.jobs-section {
+  min-height: 0;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
 .jobs-rail {
   display: grid;
   gap: 8px;
-  max-height: 44vh;
   overflow: auto;
+  scrollbar-width: thin;
+  align-content: start;
 }
 
 .rail-job {
@@ -542,7 +556,12 @@ textarea:focus-visible {
 
 .rail-job-head strong {
   overflow-wrap: anywhere;
-  line-height: 1.15;
+  line-height: 1.4;
+  font-size: 13px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
 .muted-card {
@@ -649,6 +668,7 @@ textarea:focus-visible {
 .library-shell,
 .library-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
 }
@@ -2376,7 +2396,10 @@ textarea:focus-visible {
 
 .strategy-pool-preset-head {
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 .strategy-pool-limit-control {
@@ -2404,6 +2427,7 @@ textarea:focus-visible {
 
 .strategy-pool-preset-buttons button {
   min-height: 34px;
+  cursor: pointer;
   padding: 0 10px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: var(--radius-control);
@@ -2424,19 +2448,19 @@ textarea:focus-visible {
 
 .strategy-pool-date-action {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 10px;
   flex-wrap: wrap;
-  margin-top: 12px;
   padding: 10px 12px;
   border: 1px solid rgba(148, 163, 184, 0.18);
   border-radius: var(--radius-card);
   background: rgba(248, 250, 252, 0.78);
 }
 
-.strategy-pool-date-action span {
+.strategy-pool-date-action > span {
   color: #64748b;
   font-size: 12px;
+  padding-block: 8px;
 }
 
 .strategy-pool-rerun-mode-field {
@@ -2512,6 +2536,7 @@ textarea:focus-visible {
 }
 
 .library-curve-panel {
+  min-width: 0;
   padding: 16px;
   border-radius: var(--radius-card);
   border: 1px solid var(--line);
@@ -2724,6 +2749,7 @@ textarea:focus-visible {
 
 .curve-chart-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -2891,18 +2917,73 @@ textarea:focus-visible {
   vertical-align: middle;
 }
 
+.strategy-pool-view,
 .strategy-research-view {
+  container: strategy / inline-size;
   gap: 14px;
 }
 
-.research-hero-band {
-  min-height: 126px;
-  background: var(--surface);
+:is(.strategy-pool-view, .strategy-research-view) .hero-band {
+  align-items: center;
+  padding: 16px 18px;
+  gap: 14px;
+}
+
+:is(.strategy-pool-view, .strategy-research-view) .hero-copy,
+:is(.strategy-pool-view, .strategy-research-view) .library-section-head p {
+  margin: 5px 0 0;
+}
+
+:is(.strategy-pool-view, .strategy-research-view) .library-section-head {
+  align-items: center;
+  gap: 10px 16px;
+  overflow-wrap: anywhere;
+}
+
+:is(.strategy-pool-view, .strategy-research-view) .library-section-head > .ant-btn {
+  flex-shrink: 0;
+}
+
+.strategy-pool-view .hero-metrics {
+  grid-template-columns: 1fr 1fr 1.6fr;
+  min-width: 350px;
+  gap: 0;
+}
+
+.strategy-pool-view .metric-tile {
+  padding-block: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.strategy-pool-view .metric-tile:last-child .metric-value {
+  font-size: 17px;
+  line-height: 30px;
+}
+
+.strategy-pool-view .detail-head-actions {
+  flex-wrap: wrap;
+  flex: 0 1 auto;
+}
+
+.strategy-pool-view .detail-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.strategy-pool-view .curve-date-bar {
+  grid-template-columns: repeat(2, minmax(0, 220px)) max-content;
+}
+
+.strategy-pool-view .curve-shortcut-button {
+  padding-inline: 11px;
+}
+
+.strategy-pool-view .curve-pill-row {
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
 }
 
 .research-selector-band {
   display: grid;
-  grid-template-columns: minmax(180px, 0.38fr) minmax(340px, 1fr) minmax(280px, 0.7fr);
+  grid-template-columns: minmax(170px, 0.45fr) minmax(0, 1fr) minmax(0, 0.85fr);
   gap: 14px;
   align-items: end;
 }
@@ -2916,6 +2997,7 @@ textarea:focus-visible {
 
 .research-selected-strategy {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
   min-width: 0;
   padding: 8px 12px;
@@ -2946,12 +3028,11 @@ textarea:focus-visible {
   padding: 4px;
   border: 1px solid rgba(148, 163, 184, 0.2);
   border-radius: var(--radius-control);
-  background: rgba(255, 255, 255, 0.82);
-  box-shadow: var(--shadow);
+  background: var(--surface);
 }
 
 .research-tabs button {
-  min-width: 112px;
+  min-width: min(112px, 32%);
   padding: 8px 14px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -3111,12 +3192,13 @@ textarea:focus-visible {
 .research-walk-forward-results,
 .research-walk-forward-windows {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 
 .research-axis-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(180px, 1fr)) minmax(110px, 0.45fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr)) 106px;
   gap: 12px;
   align-items: end;
 }
@@ -3145,7 +3227,7 @@ textarea:focus-visible {
 
 .research-range-row {
   display: grid;
-  grid-template-columns: minmax(160px, 1fr) repeat(3, minmax(120px, 0.7fr));
+  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
   gap: 10px;
   align-items: end;
 }
@@ -3166,6 +3248,7 @@ textarea:focus-visible {
 }
 
 .research-range-row label {
+  min-width: 0;
   display: grid;
   gap: 4px;
 }
@@ -3226,14 +3309,32 @@ textarea:focus-visible {
 
 .walk-forward-settings-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(160px, 1fr)) minmax(130px, 0.5fr);
+  grid-template-columns: 1.25fr 1fr 1fr 1fr;
   gap: 12px;
   align-items: end;
 }
 
+.walk-forward-settings-grid .ant-input-number {
+  flex: 1;
+  min-width: 0;
+}
+
+.walk-forward-parameter-select .field-head {
+  margin-bottom: 0;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.field-head .walk-grid-count {
+  color: #0f766e;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .research-date-input {
   width: 100%;
-  height: 32px;
+  min-width: 0;
+  height: 36px;
   padding: 4px 11px;
   color: #0f172a;
   background: #fff;
@@ -3248,10 +3349,6 @@ textarea:focus-visible {
 .research-date-input:focus {
   border-color: #1677ff;
   box-shadow: 0 0 0 2px rgba(5, 145, 255, 0.1);
-}
-
-.walk-forward-parameter-select {
-  max-width: 720px;
 }
 
 .walk-forward-note {
@@ -3803,7 +3900,11 @@ textarea:focus-visible {
   gap: 0;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 1020px) {
+  .shell {
+    --sidebar-width: 0px;
+  }
+
   .sidebar {
     position: static;
     width: 100%;
@@ -3840,11 +3941,12 @@ textarea:focus-visible {
     max-height: 220px;
   }
 
-  .workspace {
-    width: 100%;
-    margin-left: 0;
+  .shell.agent-open .sidebar {
+    width: calc(100% - var(--panel-width));
   }
+}
 
+@media (max-width: 760px) {
   .portfolio-editor-grid {
     grid-template-columns: 1fr;
   }
@@ -3894,18 +3996,107 @@ textarea:focus-visible {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .research-selector-band,
-  .research-overview-grid,
-  .research-heatmap-layout,
-  .optimizer-grid-explorer,
-  .research-axis-grid,
-  .walk-forward-settings-grid,
-  .walk-forward-window-row,
-  .walk-forward-dual-heatmap-grid {
+  .optimizer-grid-explorer {
     grid-template-columns: 1fr;
   }
 
   .optimizer-pool-confirm-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+}
+
+/* The assistant can resize the working area without resizing the viewport. */
+@container strategy (max-width: 900px) {
+  .research-selector-band,
+  .strategy-pool-filter-grid {
+    grid-template-columns: minmax(164px, 1fr) minmax(0, 2fr);
+    gap: 12px;
+  }
+
+  .research-selected-strategy,
+  .strategy-pool-preset-field {
+    grid-column: 1 / -1;
+  }
+
+  .research-selected-strategy {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 3px 10px;
+    gap: 12px;
+  }
+
+  .strategy-pool-preset-buttons {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .walk-forward-window-row,
+  .walk-forward-dual-heatmap-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rank-window-select {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+@container strategy (max-width: 760px) {
+  .research-overview-grid,
+  .research-heatmap-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .strategy-pool-view .library-section-head:has(.detail-head-actions) {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .walk-forward-settings-grid,
+  .research-axis-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .research-grid-count {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+}
+
+@container strategy (max-width: 640px) {
+  .strategy-pool-view .curve-date-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .curve-shortcuts {
+    grid-column: 1 / -1;
+  }
+
+  .curve-date-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .strategy-pool-view .hero-band {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .strategy-pool-view .hero-metrics {
+    min-width: 0;
+  }
+
+  .strategy-pool-view .metric-tile:first-child {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .research-selected-strategy {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .library-metric-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -3917,11 +4108,43 @@ textarea:focus-visible {
     grid-column: 1 / -1;
   }
 
-  .rank-window-select {
-    width: 100%;
-    min-width: 0;
+  .research-ai-overview-copy {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
+@container strategy (max-width: 500px) {
+  .strategy-pool-preset-buttons {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .strategy-pool-filter-grid,
+  .research-selector-band,
+  .strategy-pool-view .detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .research-tabs button {
+    flex: 1;
+    min-width: 0;
+    padding-inline: 4px;
+    font-size: 13px;
+  }
+
+  .strategy-research-view .research-settings-band .library-section-head,
+  .research-ai-overview {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@container strategy (max-width: 370px) {
+  .strategy-pool-view .curve-date-bar,
+  .walk-forward-settings-grid,
+  .research-axis-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 640px) {
@@ -4118,7 +4341,7 @@ textarea:focus-visible {
 }
 
 .shell.agent-open .workspace {
-  width: calc(100% - 248px - var(--agent-width));
+  width: calc(100% - var(--sidebar-width) - var(--panel-width));
 }
 
 .agent-panel {
@@ -4126,7 +4349,7 @@ textarea:focus-visible {
   top: 0;
   right: 0;
   bottom: 0;
-  width: var(--agent-width);
+  width: var(--panel-width);
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -4649,7 +4872,8 @@ textarea:focus-visible {
 }
 
 @media (max-width: 760px) {
-  .shell.agent-open .workspace {
+  .shell.agent-open .workspace,
+  .shell.agent-open .sidebar {
     width: 100%;
   }
 

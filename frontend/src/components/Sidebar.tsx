@@ -235,7 +235,7 @@ export function Sidebar({
             visibleTasks.map((task) => (
               <button className="rail-job task-row-button" type="button" key={task.task_id} onClick={() => openTaskDrawer(task)}>
                 <div className="rail-job-head">
-                  <strong>{taskDisplayLabel(task)}</strong>
+                  <strong title={taskDisplayLabel(task)}>{taskDisplayLabel(task)}</strong>
                   <span className={statusClass(task.status)}>{taskStatusLabel(task.status)}</span>
                 </div>
                 <div className="mini-progress">

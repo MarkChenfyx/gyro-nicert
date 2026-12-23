@@ -722,7 +722,6 @@ export default function AgentPanel({ open, onClose, onNavigate, onActivity, onPo
     <aside
       className={`agent-panel${open ? " is-open" : ""}${resizing ? " is-resizing" : ""}`}
       aria-hidden={!open}
-      style={{ width }}
     >
       <div className="agent-resize" onPointerDown={startResize} onDoubleClick={() => setWidth(clampWidth(DEFAULT_WIDTH))} title="拖动调整宽度，双击恢复默认" />
       <header className="agent-panel-head">

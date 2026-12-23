@@ -591,9 +591,8 @@ export default function StrategyResearchPage({
     <div className="view strategy-research-view">
       <section className="hero-band research-hero-band">
         <div>
-          <p className="eyebrow">Quanta</p>
           <h2>{UI_TEXT.page.research}</h2>
-          <p className="hero-copy">从策略快照出发，检查收益表现和参数稳定性，不修改原策略与参数优化结果。</p>
+          <p className="hero-copy">基于策略快照分析收益和参数稳定性，保留原策略与优化结果。</p>
         </div>
       </section>
 
@@ -625,7 +624,7 @@ export default function StrategyResearchPage({
         </label>
         {selectedPoolItem && (
           <div className="research-selected-strategy">
-            <strong>{strategyLabel(selectedPoolItem)}</strong>
+            <strong title={strategyLabel(selectedPoolItem)}>{strategyLabel(selectedPoolItem)}</strong>
             <span>{selectedPoolItem.vt_symbol || "-"} · 入池时间 {formatDate(selectedPoolItem.created_at)}</span>
           </div>
         )}
@@ -761,7 +760,7 @@ export default function StrategyResearchPage({
             <div className="library-section-head">
               <div>
                 <h3>{UI_TEXT.research.walkForward}配置</h3>
-                <p>通过滚动样本外检验，使用过去一段时间训练选参，再用固定参数运行后续 6 个月样本外回测。</p>
+                <p>在训练窗口内选参，固定参数后回测接下来 6 个月的样本外表现。</p>
               </div>
               <Button
                 type="primary"
@@ -812,10 +811,12 @@ export default function StrategyResearchPage({
                   options={[{ value: "sharpe", label: UI_TEXT.metric.sharpe }]}
                 />
               </label>
-              <div className="research-grid-count"><span>每期参数组合</span><strong>{walkGridCount || 0} 组</strong></div>
             </div>
             <label className="field walk-forward-parameter-select">
-              <span>优化参数（最多 3 个）</span>
+              <span className="field-head">
+                优化参数（最多 3 个）
+                <span className="walk-grid-count">每期参数组合 {walkGridCount || 0} 组</span>
+              </span>
               <Select
                 mode="multiple"
                 value={walkParameters}
